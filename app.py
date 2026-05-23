@@ -26,6 +26,11 @@ import audio_analyzer
 
 load_dotenv()
 
+# Suppress noisy pydub RuntimeWarnings on missing ffmpeg/ffprobe
+import warnings
+warnings.filterwarnings("ignore", message=".*ffmpeg or avconv.*", category=RuntimeWarning)
+warnings.filterwarnings("ignore", message=".*ffprobe or avprobe.*", category=RuntimeWarning)
+
 # ─── Logging ──────────────────────────────────────────────────
 
 LOG_DIR = os.path.join(os.path.dirname(__file__), "logs")
@@ -49,7 +54,7 @@ CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
 def load_config() -> dict:
     """Load config from config.yaml, fallback to .env / defaults."""
     if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH, "r") as f:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
     return {}
 
@@ -60,6 +65,16 @@ app = FastAPI(title="Suno Manager")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.mount("/downloads", StaticFiles(directory="downloads"), name="downloads")
 templates = Jinja2Templates(directory="templates")
+
+# Translations
+from translations import t as _t
+
+def _get_lang(request: Request) -> str:
+    """Read lang from cookie, default to zh."""
+    return request.cookies.get("lang", "zh")
+
+templates.env.globals["t"] = _t
+templates.env.globals["_get_lang"] = _get_lang
 
 # ─── Suno API Direct Router (replaces Node.js proxy) ────────
 from suno_router import router as suno_router
@@ -239,6 +254,7 @@ templates.env.filters["timeago"] = timeago
 
 @app.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request):
+    lang = _get_lang(request)
     stats = db.get_stats()
     credits = {"credits_left": "?"}
     try:
@@ -251,6 +267,7 @@ async def dashboard(request: Request):
 
     return templates.TemplateResponse("dashboard.html", {
         "request": request,
+        "lang": lang,
         "stats": stats,
         "credits": credits,
         "generations": recent,
@@ -260,18 +277,22 @@ async def dashboard(request: Request):
 
 @app.get("/upload", response_class=HTMLResponse)
 async def upload_page(request: Request):
+    lang = _get_lang(request)
     return templates.TemplateResponse("upload.html", {
         "request": request,
+        "lang": lang,
         "active_page": "upload",
     })
 
 
 @app.get("/songs", response_class=HTMLResponse)
 async def songs_page(request: Request, page: int = 1, status: str = "all", search: str = ""):
+    lang = _get_lang(request)
     songs_data = db.get_songs(status=status, page=page, per_page=20, search=search)
     settings = db.get_all_settings()
     return templates.TemplateResponse("songs.html", {
         "request": request,
+        "lang": lang,
         "songs_data": songs_data,
         "settings": settings,
         "current_status": status,
@@ -282,6 +303,7 @@ async def songs_page(request: Request, page: int = 1, status: str = "all", searc
 
 @app.get("/settings", response_class=HTMLResponse)
 async def settings_page(request: Request):
+    lang = _get_lang(request)
     settings = db.get_all_settings()
     api_online = False
     try:
@@ -293,6 +315,7 @@ async def settings_page(request: Request):
 
     return templates.TemplateResponse("settings.html", {
         "request": request,
+        "lang": lang,
         "settings": settings,
         "api_online": api_online,
         "active_page": "settings",
@@ -1531,14 +1554,42 @@ async def captcha_invalidate():
     return JSONResponse({"message": "CAPTCHA token invalidated"})
 
 
+# ─── Language ───────────────────────────────────────────────
+
+@app.post("/api/lang")
+async def set_language(request: Request):
+    """Set UI language preference."""
+    data = await request.json()
+    lang = data.get("lang", "zh")
+    if lang not in ("zh", "en"):
+        lang = "zh"
+    response = JSONResponse({"lang": lang})
+    response.set_cookie("lang", lang, max_age=365 * 24 * 3600, samesite="lax")
+    return response
+
+
+# ─── API Docs ───────────────────────────────────────────────
+
+@app.get("/docs-page", response_class=HTMLResponse)
+async def docs_page(request: Request):
+    """API documentation page."""
+    lang = _get_lang(request)
+    return templates.TemplateResponse("docs.html", {
+        "request": request,
+        "lang": lang,
+        "active_page": "docs",
+    })
+
+
 # ─── Suno History (browse remote library) ────────────────────
 
 @app.get("/history")
 async def history_page(request: Request, page: int = 1):
     """Browse Suno library history."""
+    lang = _get_lang(request)
     settings = db.get_all_settings()
     return templates.TemplateResponse("history.html", {
-        "request": request, "settings": settings, "current_page": page,
+        "request": request, "lang": lang, "settings": settings, "current_page": page,
         "active_page": "history",
     })
 

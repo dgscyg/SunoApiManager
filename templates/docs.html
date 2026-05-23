@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}{{ t('docs_title', lang) }}{% endblock %}
+{% block content %}
+<div class="max-w-6xl mx-auto">
+    <h1 class="text-3xl font-bold text-white mb-2">{{ t('docs_title', lang) }}</h1>
+    <p class="text-gray-400 mb-6">{{ t('docs_desc', lang) }}<code class="bg-zinc-800 px-2 py-0.5 rounded text-blue-300 text-sm">{{ t('docs_base_url', lang) }}</code></p>
+
+    <div class="mb-6 p-4 bg-zinc-800/60 rounded-lg border border-blue-500/30">
+        <span class="text-blue-400 font-semibold">{{ t('docs_swagger', lang) }}:</span>
+        <a href="http://localhost:8080/docs" target="_blank" class="text-blue-300 hover:text-blue-100 ml-2 underline">http://localhost:8080/docs</a>
+    </div>
+
+    <div class="space-y-4">
+        {% set endpoints = [
+            ("POST", "/suno/generate",         t('docs_simple_gen', lang)),
+            ("POST", "/suno/custom-generate",  t('docs_custom_gen', lang)),
+            ("POST", "/suno/extend",           t('docs_extend', lang)),
+            ("POST", "/suno/concat",           t('docs_concat', lang)),
+            ("POST", "/suno/lyrics",           t('docs_lyrics', lang)),
+            ("GET",  "/suno/feed",             t('docs_feed', lang)),
+            ("GET",  "/suno/clip/{clip_id}",   t('docs_clip', lang)),
+            ("GET",  "/suno/credits",          t('docs_credits', lang)),
+            ("GET",  "/suno/models",           t('docs_models', lang)),
+            ("GET",  "/suno/billing-info",     t('docs_billing', lang)),
+            ("POST", "/suno/convert-wav",      t('docs_convert_wav', lang)),
+            ("GET",  "/suno/wav-url",          t('docs_wav_url', lang)),
+        ] %}
+        {% for method, path, desc in endpoints %}
+        <div class="bg-zinc-800/40 rounded-lg p-4 border border-zinc-700/50 hover:border-blue-500/20 transition-colors">
+            <div class="flex items-center gap-3 mb-2">
+                <span class="px-2 py-0.5 rounded text-xs font-bold uppercase
+                    {% if method == 'GET' %}bg-green-600/20 text-green-400
+                    {% else %}bg-yellow-600/20 text-yellow-400{% endif %}">
+                    {{ method }}
+                </span>
+                <code class="text-blue-300 text-sm">{{ path }}</code>
+            </div>
+            <p class="text-gray-400 text-sm">{{ desc }}</p>
+        </div>
+        {% endfor %}
+    </div>
+
+    <!-- Generate request body example -->
+    <h2 class="text-xl font-bold text-white mt-8 mb-4">{{ t('docs_request_body', lang) }}</h2>
+    <div class="space-y-4">
+        <div class="bg-zinc-900 rounded-lg p-4 border border-zinc-700">
+            <div class="text-xs text-gray-500 mb-2">POST /suno/generate</div>
+            <pre class="text-sm text-green-300"><code>{
+  "prompt": "A happy pop song about sunshine",
+  "make_instrumental": false,
+  "model": "chirp-v3-5"
+}</code></pre>
+        </div>
+        <div class="bg-zinc-900 rounded-lg p-4 border border-zinc-700">
+            <div class="text-xs text-gray-500 mb-2">POST /suno/custom-generate</div>
+            <pre class="text-sm text-green-300"><code>{
+  "prompt": "[Verse]\nHello world\n[Chorus]\nLa la la",
+  "tags": "pop, upbeat",
+  "title": "Hello World",
+  "negative_tags": "",
+  "make_instrumental": false,
+  "model": "chirp-v3-5"
+}</code></pre>
+        </div>
+        <div class="bg-zinc-900 rounded-lg p-4 border border-zinc-700">
+            <div class="text-xs text-gray-500 mb-2">POST /suno/extend</div>
+            <pre class="text-sm text-green-300"><code>{
+  "audio_id": "a110f9f8-52f3-4468-a5da-37abd60d8c38",
+  "prompt": "continue with a guitar solo",
+  "continue_at": 120.0,
+  "tags": "rock",
+  "model": "chirp-v3-5"
+}</code></pre>
+        </div>
+    </div>
+
+    <!-- Response example -->
+    <h2 class="text-xl font-bold text-white mt-8 mb-4">{{ t('docs_response', lang) }}</h2>
+    <div class="bg-zinc-900 rounded-lg p-4 border border-zinc-700">
+        <div class="text-xs text-gray-500 mb-2">200 OK</div>
+        <pre class="text-sm text-green-300"><code>[
+  {
+    "id": "a110f9f8-52f3-4468-a5da-37abd60d8c38",
+    "title": "Hello World",
+    "audio_url": "https://cdn1.suno.ai/...mp3",
+    "image_url": "https://cdn2.suno.ai/...jpeg",
+    "status": "streaming",
+    "duration": 237.5,
+    "model_name": "chirp-v3-5",
+    "tags": "pop, upbeat"
+  }
+]</code></pre>
+    </div>
+</div>
+{% endblock %}

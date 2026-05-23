@@ -17,8 +17,10 @@ import random
 import uuid
 from http.cookies import SimpleCookie
 from typing import Callable, Optional
+from urllib.parse import urlparse
 
 import aiohttp
+import httpx
 
 logger = logging.getLogger("suno-manager")
 
@@ -36,11 +38,22 @@ class SunoClient:
     """Direct client for Suno's internal API with Clerk authentication."""
 
     BASE_URL = "https://studio-api.prod.suno.com"
-    CLERK_URL = "https://clerk.suno.com"
-    CLERK_VERSION = "5.15.0"
+    CLERK_URL = "https://auth.suno.com"
+    CLERK_VERSION = "5.117.0"
+    CLERK_API_VERSION = "2025-11-10"
     DEFAULT_MODEL = "chirp-v3-5"
+    WINDOWS_UA_146 = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/146.0.0.0 Safari/537.36"
+    )
+    SEC_CH_UA_146 = '"Chromium";v="146", "Not-A.Brand";v="24", "Google Chrome";v="146"'
+    ANDROID_CLIENT = "android 1.71.0 (336)"
+    ANDROID_REGION = "zh-CN"
+    ANDROID_ACCEPT_LANGUAGE = "zh-CN"
+    ANDROID_USER_AGENT = "okhttp/4.12.0"
 
-    def __init__(self, cookie_string: str):
+    def __init__(self, cookie_string: str, proxy_url: str | None = None):
         """Initialize with raw cookie string from Suno browser session.
 
         Args:
@@ -62,11 +75,25 @@ class SunoClient:
                     self.cookies[key] = value.strip()
             # Skip bare attributes like "Secure" or "HttpOnly" (no '=')
 
-        if "__client" not in self.cookies:
+        self.client_token = self.cookies.get("__client") or self.cookies.get("__client_Jnxw-muT")
+        if not self.client_token:
             raise ValueError("Cookie string must contain __client token for Clerk auth")
 
         # Device ID: use ajs_anonymous_id cookie or generate random UUID
         self.device_id = self.cookies.get("ajs_anonymous_id", str(uuid.uuid4()))
+        self.anonymous_id = self.cookies.get("ajs_anonymous_id", str(uuid.uuid4()))
+        self.android_session_id: str | None = None
+
+        # Proxy rotation: support comma/semicolon/space separated list
+        raw_proxy = proxy_url or os.getenv("SUNO_PROXY_URL", "")
+        self._proxy_list: list[str] = []
+        self._proxy_index: int = 0
+        if raw_proxy:
+            for part in raw_proxy.strip().replace(";", ",").replace(" ", ",").split(","):
+                part = part.strip()
+                if part and part not in self._proxy_list:
+                    self._proxy_list.append(part)
+        self._proxy_url: str | None = self._proxy_list[0] if self._proxy_list else None
 
         # Auth state
         self.sid: str | None = None       # Clerk session ID
@@ -74,20 +101,23 @@ class SunoClient:
         self._token_refreshed_at: float = 0  # timestamp of last token refresh
         self._token_ttl: int = 50         # seconds before refreshing (JWT typically lasts 60s)
         self._initialized = False
+        self._generation_context_refreshed_at: float = 0
+        self._generation_context_ttl: int = 300
 
         # Random user agent (picked once per instance)
         self.user_agent = random.choice(_USER_AGENTS)
+        self.browser_user_agent = self.WINDOWS_UA_146
 
         # Default headers sent with every Suno API request
         self._default_headers = {
             "Affiliate-Id": "undefined",
             "Device-Id": f'"{self.device_id}"',  # Wrapped in literal quotes
-            "x-suno-client": "Android prerelease-4nt180t 1.0.42",
+            "x-suno-client": self.ANDROID_CLIENT,
+            "x-suno-region": self.ANDROID_REGION,
             "X-Requested-With": "com.suno.android",
-            "sec-ch-ua": '"Chromium";v="130", "Android WebView";v="130", "Not?A_Brand";v="99"',
-            "sec-ch-ua-mobile": "?1",
-            "sec-ch-ua-platform": '"Android"',
-            "User-Agent": self.user_agent,
+            "accept-language": self.ANDROID_ACCEPT_LANGUAGE,
+            "User-Agent": self.ANDROID_USER_AGENT,
+            "anonymous-id": self.anonymous_id,
         }
 
         # aiohttp session (created lazily)
@@ -96,7 +126,25 @@ class SunoClient:
         # CAPTCHA solver (lazy-initialized)
         self._captcha_solver = None
 
-        logger.info(f"SunoClient created (device_id={self.device_id[:8]}...)")
+        logger.info(f"SunoClient created (device_id={self.device_id[:8]}... proxies={len(self._proxy_list)})")
+
+    # ─── Proxy Rotation ──────────────────────────────────────
+
+    @property
+    def proxy_url(self) -> str | None:
+        return self._proxy_url
+
+    def _next_proxy(self) -> str | None:
+        if not self._proxy_list:
+            return None
+        if len(self._proxy_list) == 1:
+            return self._proxy_list[0]
+        proxy = self._proxy_list[self._proxy_index % len(self._proxy_list)]
+        self._proxy_index += 1
+        return proxy
+
+    def _set_proxy(self, proxy_url: str | None):
+        self._proxy_url = proxy_url
 
     # ─── Session Management ──────────────────────────────────
 
@@ -117,6 +165,58 @@ class SunoClient:
         """Serialize cookies dict to header string."""
         return "; ".join(f"{k}={v}" for k, v in self.cookies.items())
 
+    def _parse_cookie_dict(self, raw: str) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for part in raw.split("; "):
+            if "=" not in part:
+                continue
+            name, value = part.split("=", 1)
+            result[name] = value
+        return result
+
+    def _replace_or_append_session_cookie(self, raw_cookie: str, session_token: str) -> str:
+        parts = []
+        seen = False
+        for part in raw_cookie.split("; "):
+            if "=" not in part:
+                continue
+            name, _value = part.split("=", 1)
+            if name == "__session":
+                parts.append(f"__session={session_token}")
+                seen = True
+            else:
+                parts.append(part)
+        if not seen:
+            parts.append(f"__session={session_token}")
+        return "; ".join(parts)
+
+    def _build_request_headers(self, *, auth: bool = True, android_profile: bool = False) -> dict[str, str]:
+        headers = {**self._default_headers}
+        if android_profile:
+            headers.update({
+                "x-suno-client": self.ANDROID_CLIENT,
+                "x-suno-region": self.ANDROID_REGION,
+                "accept-language": self.ANDROID_ACCEPT_LANGUAGE,
+                "User-Agent": self.ANDROID_USER_AGENT,
+                "anonymous-id": self.anonymous_id,
+                # Android-style sec-ch headers
+                "sec-ch-ua": '"Android WebView";v="131", "Chromium";v="131", "Not-A.Brand";v="24"',
+                "sec-ch-ua-mobile": "?1",
+                "sec-ch-ua-platform": '"Android"',
+            })
+            if self.android_session_id:
+                headers["session-id"] = self.android_session_id
+        else:
+            headers.update({
+                "User-Agent": self.user_agent,
+                "accept-language": "en-US,en;q=0.9",
+            })
+
+        headers["Cookie"] = self._serialize_cookies()
+        if auth and self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        return headers
+
     def _merge_set_cookies(self, response: aiohttp.ClientResponse):
         """Merge set-cookie headers from response into our cookie jar."""
         for header_value in response.headers.getall("set-cookie", []):
@@ -124,6 +224,23 @@ class SunoClient:
             sc.load(header_value)
             for key, morsel in sc.items():
                 self.cookies[key] = morsel.value
+        if response.headers.get("session-id"):
+            self.android_session_id = response.headers.get("session-id")
+
+    def get_playwright_proxy_settings(self) -> dict | None:
+        if not self._proxy_url:
+            return None
+        parsed = urlparse(self._proxy_url)
+        if not parsed.scheme or not parsed.hostname or not parsed.port:
+            return {"server": self._proxy_url}
+        settings = {
+            "server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}",
+        }
+        if parsed.username:
+            settings["username"] = parsed.username
+        if parsed.password:
+            settings["password"] = parsed.password
+        return settings
 
     # ─── Clerk Authentication ────────────────────────────────
 
@@ -147,14 +264,23 @@ class SunoClient:
         """
         session = await self._get_session()
         url = f"{self.CLERK_URL}/v1/client"
-        params = {"_is_native": "true", "_clerk_js_version": self.CLERK_VERSION}
+        params = {
+            "__clerk_api_version": self.CLERK_API_VERSION,
+            "_clerk_js_version": self.CLERK_VERSION,
+        }
         headers = {
-            "Authorization": self.cookies["__client"],
-            "User-Agent": self.user_agent,
+            "Authorization": self.client_token,
+            "User-Agent": self.browser_user_agent,
             "Cookie": self._serialize_cookies(),
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://suno.com",
+            "Referer": "https://suno.com/create",
+            "sec-ch-ua": self.SEC_CH_UA_146,
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
         }
 
-        async with session.get(url, params=params, headers=headers) as resp:
+        async with session.get(url, params=params, headers=headers, proxy=self.proxy_url) as resp:
             self._merge_set_cookies(resp)
             if resp.status != 200:
                 text = await resp.text()
@@ -181,15 +307,24 @@ class SunoClient:
 
         session = await self._get_session()
         url = f"{self.CLERK_URL}/v1/client/sessions/{self.sid}/tokens"
-        params = {"_is_native": "true", "_clerk_js_version": self.CLERK_VERSION}
+        params = {
+            "__clerk_api_version": self.CLERK_API_VERSION,
+            "_clerk_js_version": self.CLERK_VERSION,
+        }
         headers = {
-            "Authorization": self.cookies["__client"],
-            "User-Agent": self.user_agent,
+            "Authorization": self.client_token,
+            "User-Agent": self.browser_user_agent,
             "Cookie": self._serialize_cookies(),
             "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://suno.com",
+            "Referer": "https://suno.com/create",
+            "sec-ch-ua": self.SEC_CH_UA_146,
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
         }
 
-        async with session.post(url, params=params, headers=headers, json={}) as resp:
+        async with session.post(url, params=params, headers=headers, json={}, proxy=self.proxy_url) as resp:
             self._merge_set_cookies(resp)
             if resp.status != 200:
                 text = await resp.text()
@@ -202,6 +337,125 @@ class SunoClient:
         self.token = jwt
         self._token_refreshed_at = asyncio.get_event_loop().time()
         logger.debug("JWT token refreshed")
+
+    def refresh_browser_session_token(self, raw_cookie: str) -> tuple[str, str]:
+        cookies = self._parse_cookie_dict(raw_cookie)
+        client_token = cookies.get("__client") or cookies.get("__client_Jnxw-muT")
+        if not client_token:
+            raise RuntimeError("Missing __client cookie")
+
+        common_headers = {
+            "Authorization": client_token,
+            "Cookie": raw_cookie,
+            "User-Agent": self.WINDOWS_UA_146,
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://suno.com",
+            "Referer": "https://suno.com/create",
+            "sec-ch-ua": self.SEC_CH_UA_146,
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
+        }
+
+        last_error: Exception | None = None
+        # Build attempt list: try each proxy twice, then direct twice
+        proxy_attempts = []
+        for proxy in self._proxy_list:
+            proxy_attempts.append(("proxy", proxy))
+            proxy_attempts.append(("proxy", proxy))
+        attempts = proxy_attempts + [("direct", None), ("direct", None)]
+        if not attempts:
+            attempts = [("direct", None)]
+        for attempt, (route_name, route_proxy) in enumerate(attempts, start=1):
+            try:
+                client_kwargs = {
+                    "headers": common_headers,
+                    "follow_redirects": True,
+                    "http2": True,
+                    "timeout": 60.0,
+                }
+                if route_proxy:
+                    client_kwargs["proxy"] = route_proxy
+
+                with httpx.Client(**client_kwargs) as client:
+                    get_session_url = (
+                        f"{self.CLERK_URL}/v1/client"
+                        f"?__clerk_api_version={self.CLERK_API_VERSION}&_clerk_js_version={self.CLERK_VERSION}"
+                    )
+                    session_response = client.get(get_session_url)
+                    session_response.raise_for_status()
+                    session_data = session_response.json()
+                    sid = (((session_data or {}).get("response") or {}).get("last_active_session_id"))
+                    if not sid:
+                        raise RuntimeError(f"Failed to get session id: {session_data}")
+
+                    renew_url = (
+                        f"{self.CLERK_URL}/v1/client/sessions/{sid}/tokens"
+                        f"?__clerk_api_version={self.CLERK_API_VERSION}&_clerk_js_version={self.CLERK_VERSION}"
+                    )
+                    renew_response = client.post(renew_url, json={})
+                    renew_response.raise_for_status()
+                    renew_data = renew_response.json()
+                    jwt = renew_data.get("jwt")
+                    if not jwt:
+                        raise RuntimeError(f"Failed to get renewed jwt: {renew_data}")
+
+                logger.info(f"refresh_session_attempt={attempt} route={route_name} ok=true")
+                return jwt, self._replace_or_append_session_cookie(raw_cookie, jwt)
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    f"refresh_session_attempt={attempt} route={route_name} ok=false "
+                    f"err={type(exc).__name__}: {exc}"
+                )
+                if attempt < len(attempts):
+                    time_to_sleep = 2
+                    import time
+                    time.sleep(time_to_sleep)
+
+        raise last_error or RuntimeError("Unknown refresh session failure")
+
+    async def ensure_generation_context(self, force: bool = False):
+        """Warm up Android-like generation context and keep session-id fresh."""
+        if not self._initialized:
+            raise Exception("SunoClient not initialized — call await client.init() first")
+
+        now = asyncio.get_event_loop().time()
+        if not force and self._generation_context_refreshed_at and now - self._generation_context_refreshed_at < self._generation_context_ttl:
+            return
+
+        steps = [
+            ("POST", "/api/app_version_update/", {"app_name": "Suno", "platform": "android", "current_version": "336"}),
+            ("GET", "/api/session/", None),
+            ("GET", "/api/billing/info/", None),
+            ("GET", "/api/modals", None),
+        ]
+        for method, path, payload in steps:
+            try:
+                await self._request(
+                    method,
+                    path,
+                    json=payload if method != "GET" else None,
+                    timeout=20,
+                    retry_auth=True,
+                    android_profile=True,
+                )
+            except Exception as exc:
+                logger.warning(f"Generation context warmup failed at {path}: {exc}")
+                break
+
+        self._generation_context_refreshed_at = asyncio.get_event_loop().time()
+
+    async def submit_user_check(self, captcha_token: str) -> dict | list:
+        """Submit solved captcha token to the shared user_check gate."""
+        await self.ensure_generation_context()
+        return await self._request(
+            "POST",
+            "/api/user_actions/user_check/",
+            json={"captcha_token": captcha_token},
+            timeout=20,
+            retry_auth=True,
+            android_profile=True,
+        )
 
     # ─── CAPTCHA ────────────────────────────────────────────
 
@@ -227,6 +481,7 @@ class SunoClient:
         base_url: str | None = None,
         timeout: int = 10,
         retry_auth: bool = True,
+        android_profile: bool = False,
         **kwargs,
     ) -> dict | list:
         """Make an authenticated request to the Suno API.
@@ -256,9 +511,7 @@ class SunoClient:
         session = await self._get_session()
         url = f"{base_url or self.BASE_URL}{path}"
 
-        headers = {**self._default_headers}
-        headers["Authorization"] = f"Bearer {self.token}"
-        headers["Cookie"] = self._serialize_cookies()
+        headers = self._build_request_headers(auth=True, android_profile=android_profile)
 
         # Merge any extra headers from kwargs
         if "headers" in kwargs:
@@ -267,7 +520,7 @@ class SunoClient:
         client_timeout = aiohttp.ClientTimeout(total=timeout)
 
         async with session.request(
-            method, url, headers=headers, timeout=client_timeout, **kwargs
+            method, url, headers=headers, timeout=client_timeout, proxy=self.proxy_url, **kwargs
         ) as resp:
             self._merge_set_cookies(resp)
 
@@ -283,6 +536,19 @@ class SunoClient:
             if resp.status == 204:
                 return {"status": 204, "message": "No content"}
 
+            if resp.status == 429:
+                retry_after = resp.headers.get("Retry-After", "10")
+                try:
+                    wait_s = min(int(retry_after), 60)
+                except ValueError:
+                    wait_s = 10
+                logger.warning(f"429 rate limited on {path}, waiting {wait_s}s")
+                await asyncio.sleep(wait_s)
+                return await self._request(
+                    method, path, base_url=base_url, timeout=timeout,
+                    retry_auth=False, **kwargs
+                )
+
             if resp.status not in (200, 201):
                 text = await resp.text()
                 logger.error(f"Suno API error ({resp.status}) {method} {path}: {text[:300]}")
@@ -291,6 +557,31 @@ class SunoClient:
             return await resp.json()
 
     # ─── Generation API ──────────────────────────────────────
+
+    async def _generate_with_captcha_retry(
+        self,
+        payload: dict,
+        operation_name: str = "generate",
+    ) -> dict:
+        """Execute a generate POST with automatic captcha retry on 422 token errors."""
+        try:
+            data = await self._request(
+                "POST", "/api/generate/v2/", json=payload, timeout=30, retry_auth=False, android_profile=True
+            )
+        except Exception as e:
+            if "422" in str(e) and "token" in str(e).lower():
+                logger.warning(f"{operation_name} 422 — CAPTCHA token invalid, re-solving...")
+                self.captcha_solver.invalidate_token()
+                captcha_token = await self.captcha_solver.get_token(force=True)
+                if captcha_token:
+                    await self.submit_user_check(captcha_token)
+                payload["token"] = captcha_token
+                data = await self._request(
+                    "POST", "/api/generate/v2/", json=payload, timeout=30, retry_auth=False, android_profile=True
+                )
+            else:
+                raise
+        return data
 
     async def generate(
         self,
@@ -302,7 +593,10 @@ class SunoClient:
 
         POST https://studio-api.prod.suno.com/api/generate/v2/
         """
+        await self.ensure_generation_context()
         captcha_token = await self._get_captcha_token()
+        if captcha_token:
+            await self.submit_user_check(captcha_token)
         payload = {
             "gpt_description_prompt": prompt,
             "prompt": "",
@@ -312,21 +606,7 @@ class SunoClient:
             "token": captcha_token,
         }
         logger.info(f"generate: prompt='{prompt[:60]}...', model={model}")
-        try:
-            data = await self._request(
-                "POST", "/api/generate/v2/", json=payload, timeout=30, retry_auth=False
-            )
-        except Exception as e:
-            if "422" in str(e) and "token" in str(e).lower():
-                logger.warning("Generate 422 — CAPTCHA token invalid, re-solving...")
-                self.captcha_solver.invalidate_token()
-                captcha_token = await self.captcha_solver.get_token(force=True)
-                payload["token"] = captcha_token
-                data = await self._request(
-                    "POST", "/api/generate/v2/", json=payload, timeout=30, retry_auth=False
-                )
-            else:
-                raise
+        data = await self._generate_with_captcha_retry(payload, "Generate")
         clips = data.get("clips", [])
         return [self._map_audio_info(c) for c in clips]
 
@@ -343,7 +623,10 @@ class SunoClient:
 
         POST https://studio-api.prod.suno.com/api/generate/v2/
         """
+        await self.ensure_generation_context()
         captcha_token = await self._get_captcha_token()
+        if captcha_token:
+            await self.submit_user_check(captcha_token)
         payload = {
             "prompt": prompt,
             "tags": tags,
@@ -355,21 +638,7 @@ class SunoClient:
             "token": captcha_token,
         }
         logger.info(f"custom_generate: title='{title}', model={model}, tags='{tags[:50]}'")
-        try:
-            data = await self._request(
-                "POST", "/api/generate/v2/", json=payload, timeout=30, retry_auth=False
-            )
-        except Exception as e:
-            if "422" in str(e) and "token" in str(e).lower():
-                logger.warning("Generate 422 — CAPTCHA token invalid, re-solving...")
-                self.captcha_solver.invalidate_token()
-                captcha_token = await self.captcha_solver.get_token(force=True)
-                payload["token"] = captcha_token
-                data = await self._request(
-                    "POST", "/api/generate/v2/", json=payload, timeout=30, retry_auth=False
-                )
-            else:
-                raise
+        data = await self._generate_with_captcha_retry(payload, "CustomGenerate")
         clips = data.get("clips", [])
         result = [self._map_audio_info(c) for c in clips]
         logger.info(f"custom_generate success: {len(result)} clips, ids={[r['id'] for r in result]}")
@@ -389,7 +658,10 @@ class SunoClient:
 
         POST https://studio-api.prod.suno.com/api/generate/v2/
         """
+        await self.ensure_generation_context()
         captcha_token = await self._get_captcha_token()
+        if captcha_token:
+            await self.submit_user_check(captcha_token)
         payload = {
             "prompt": prompt,
             "tags": tags,
@@ -404,21 +676,7 @@ class SunoClient:
             "token": captcha_token,
         }
         logger.info(f"extend_audio: clip={audio_id[:8]}, continue_at={continue_at}")
-        try:
-            data = await self._request(
-                "POST", "/api/generate/v2/", json=payload, timeout=30, retry_auth=False
-            )
-        except Exception as e:
-            if "422" in str(e) and "token" in str(e).lower():
-                logger.warning("Extend 422 — CAPTCHA token invalid, re-solving...")
-                self.captcha_solver.invalidate_token()
-                captcha_token = await self.captcha_solver.get_token(force=True)
-                payload["token"] = captcha_token
-                data = await self._request(
-                    "POST", "/api/generate/v2/", json=payload, timeout=30, retry_auth=False
-                )
-            else:
-                raise
+        data = await self._generate_with_captcha_retry(payload, "ExtendAudio")
         clips = data.get("clips", [])
         return [self._map_audio_info(c) for c in clips]
 
@@ -706,7 +964,8 @@ async def get_client() -> SunoClient:
             "or as SUNO_COOKIE environment variable."
         )
 
-    _client = SunoClient(cookie)
+    proxy_url = _load_proxy_url()
+    _client = SunoClient(cookie, proxy_url=proxy_url)
     await _client.init()
     return _client
 
@@ -732,7 +991,7 @@ def _load_cookie() -> str:
         import yaml
         config_path = os.path.join(os.path.dirname(__file__), "config.yaml")
         if os.path.exists(config_path):
-            with open(config_path, "r") as f:
+            with open(config_path, "r", encoding="utf-8") as f:
                 cfg = yaml.safe_load(f) or {}
             cookie = cfg.get("suno_api", {}).get("cookie", "")
             if cookie and "__client" in cookie:
@@ -745,3 +1004,18 @@ def _load_cookie() -> str:
         return cookie
 
     return ""
+
+
+def _load_proxy_url() -> str:
+    try:
+        import yaml
+        config_path = os.path.join(os.path.dirname(__file__), "config.yaml")
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
+                cfg = yaml.safe_load(f) or {}
+            proxy_url = cfg.get("suno_api", {}).get("proxy_url", "")
+            if proxy_url:
+                return str(proxy_url).strip()
+    except Exception:
+        pass
+    return (os.getenv("SUNO_PROXY_URL", "") or "").strip()

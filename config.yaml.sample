@@ -4,6 +4,11 @@
 suno_api:
   # Suno session cookie — __client cookie value from browser
   cookie: ""
+  # Optional authenticated proxy used by browser/API CAPTCHA flow.
+  # Single proxy:  proxy_url: "http://user:pass@host:port"
+  # Multiple proxies (comma/semicolon separated for rotation):
+  #   proxy_url: "http://p1:8080,http://p2:8081,socks5://p3:1080"
+  proxy_url: ""
 
 # Song generation settings
 generation:

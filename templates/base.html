@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8"/>
     <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-    <title>{% block title %}Suno Manager{% endblock %}</title>
+    <title>{% block title %}{{ t('app_title', lang) }}{% endblock %}</title>
     <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet"/>
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet"/>
@@ -137,18 +137,23 @@
                 <div class="w-10 h-10 rounded-lg bg-primary flex items-center justify-center text-white shadow-lg shadow-primary/20">
                     <span class="material-icons">music_note</span>
                 </div>
-                <h1 class="text-xl font-bold tracking-tight text-white">Suno Manager</h1>
+                <h1 class="text-xl font-bold tracking-tight text-white">{{ t('app_title', lang) }}</h1>
             </a>
             <!-- Nav Links -->
             <div class="hidden md:flex items-center gap-1 ml-6">
-                <a href="/" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'dashboard' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">Dashboard</a>
-                <a href="/upload" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'upload' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">Upload</a>
-                <a href="/songs" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'songs' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">Songs</a>
-                <a href="/history" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'history' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">History</a>
-                <a href="/settings" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'settings' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">Settings</a>
+                <a href="/" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'dashboard' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">{{ t('nav_dashboard', lang) }}</a>
+                <a href="/upload" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'upload' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">{{ t('nav_upload', lang) }}</a>
+                <a href="/songs" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'songs' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">{{ t('nav_songs', lang) }}</a>
+                <a href="/history" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'history' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">{{ t('nav_history', lang) }}</a>
+                <a href="/docs-page" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'docs' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">{{ t('nav_docs', lang) }}</a>
+                <a href="/settings" class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {{ 'bg-primary/10 text-primary' if active_page == 'settings' else 'text-slate-400 hover:text-white hover:bg-white/5' }}">{{ t('nav_settings', lang) }}</a>
             </div>
         </div>
         <div class="flex items-center gap-4">
+            <!-- Language Switch -->
+            <button onclick="switchLang()" class="px-3 py-1.5 rounded-lg text-sm font-medium bg-surface-dark border border-white/10 text-slate-300 hover:text-white hover:border-white/20 transition-colors">
+                {{ t('lang_switch', lang) }}
+            </button>
             <div id="api-status" class="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface-dark border border-white/5 text-sm">
                 <span class="w-2 h-2 rounded-full bg-slate-500" id="status-dot"></span>
                 <span class="text-slate-400" id="status-text">Checking...</span>
@@ -156,7 +161,7 @@
             <div id="credits-badge" class="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface-dark border border-white/5 text-sm">
                 <span class="material-icons text-primary text-sm">bolt</span>
                 <span class="text-slate-300 font-medium" id="credits-count">...</span>
-                <span class="text-slate-500">Credits</span>
+                <span class="text-slate-500">{{ t('credits_left', lang) }}</span>
             </div>
         </div>
     </div>
@@ -320,6 +325,15 @@
             }
         } catch(e) {}
     })();
+</script>
+
+<script>
+    async function switchLang() {
+        const current = document.cookie.match(/lang=([^;]+)/)?.[1] || 'zh';
+        const next = current === 'zh' ? 'en' : 'zh';
+        await fetch('/api/lang', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({lang: next}) });
+        location.reload();
+    }
 </script>
 {% block scripts %}{% endblock %}
 </body>
