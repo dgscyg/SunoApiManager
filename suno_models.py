@@ -4,7 +4,7 @@ Used by suno_router.py for Swagger/OpenAPI documentation.
 """
 
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import Any, Optional
 
 
 # ─── Request Models ──────────────────────────────────────────
@@ -51,6 +51,77 @@ class LyricsRequest(BaseModel):
     prompt: str = Field(..., description="Description of desired lyrics")
 
     model_config = {"json_schema_extra": {"examples": [{"prompt": "A love song about the ocean"}]}}
+
+
+class OpenAIMessage(BaseModel):
+    """OpenAI-style chat message."""
+    role: str = Field(..., description="Message role, e.g. system/user/assistant/developer")
+    content: str = Field(..., description="Text content")
+
+
+class OpenAIChatCompletionRequest(BaseModel):
+    """Minimal OpenAI-compatible /v1/chat/completions request used by this project."""
+    model: str = Field("chirp-v3-5", description="Requested model id")
+    messages: list[OpenAIMessage] = Field(default_factory=list, description="Conversation messages")
+    stream: bool = Field(False, description="Streaming not supported; kept for compatibility")
+    make_instrumental: bool = Field(True, description="Whether to generate instrumental music")
+    tags: str = Field("", description="Optional style tags for custom generation mode")
+    title: str = Field("", description="Optional title for custom generation mode")
+    negative_tags: str = Field("", description="Optional styles to avoid")
+    wait_audio: bool = Field(False, description="Compatibility field from gcui-art/suno-api; ignored by current backend")
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [{
+                "model": "chirp-v3-5",
+                "messages": [
+                    {"role": "system", "content": "You are a helpful music generator."},
+                    {"role": "user", "content": "Create a dreamy lo-fi piano track for a rainy night."},
+                ],
+                "stream": False,
+                "make_instrumental": True,
+            }]
+        }
+    }
+
+
+class OpenAIChatCompletionChoiceMessage(BaseModel):
+    role: str = "assistant"
+    content: str
+
+
+class OpenAIChatCompletionChoice(BaseModel):
+    index: int = 0
+    message: OpenAIChatCompletionChoiceMessage
+    finish_reason: str = "stop"
+
+
+class OpenAIChatCompletionUsage(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+
+class OpenAIChatCompletionResponse(BaseModel):
+    id: str
+    object: str = "chat.completion"
+    created: int
+    model: str
+    choices: list[OpenAIChatCompletionChoice]
+    usage: OpenAIChatCompletionUsage
+
+
+class OpenAIModelCard(BaseModel):
+    id: str
+    object: str = "model"
+    created: int = 0
+    owned_by: str = "suno-manager"
+    permission: list[Any] = Field(default_factory=list)
+
+
+class OpenAIModelListResponse(BaseModel):
+    object: str = "list"
+    data: list[OpenAIModelCard]
 
 
 # ─── Response Models ─────────────────────────────────────────

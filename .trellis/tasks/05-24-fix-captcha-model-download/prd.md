@@ -25,3 +25,4 @@
 - 用户已确认：大模型是必要的，问题重点在下载/运行链路而不是移除模型。
 - 当前证据显示：`botright.modules.hcaptcha` 仍依赖旧 API `hcaptcha_challenger.agent`，而已安装的 `hcaptcha_challenger` 提供的是新版 `hcaptcha_challenger.agents.*`。
 - 在 CAPTCHA 修复完成后，用户追加了下载体验需求：新下载与重下载的 MP3 需要内嵌封面图和歌词，且应支持对历史本地下载目录做无重下载的批量标签补写。
+- 用户随后要求参考 `gcui-art/suno-api`，增加 OpenAI 风格请求兼容层，重点是接收 `/v1/chat/completions` 风格的 `messages[]` 输入，而不是完整复制 OpenAI 全协议行为。

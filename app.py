@@ -23,6 +23,7 @@ import yaml
 import database as db
 from suno_api import get_client, reset_client
 import audio_analyzer
+from suno_models import OpenAIChatCompletionRequest, OpenAIModelCard, OpenAIModelListResponse
 
 try:
     from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TALB, TCON, TDRC, TIT2, TPE1, USLT
@@ -1114,6 +1115,78 @@ def _repair_local_mp3_metadata_candidates(candidates: list[dict]) -> dict:
     }
 
 
+def _extract_openai_user_prompt(messages: list[dict]) -> str:
+    """Extract the last user message content from an OpenAI-style messages array."""
+    user_content = ""
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") != "user":
+            continue
+        content = message.get("content", "")
+        if isinstance(content, str):
+            user_content = content.strip()
+        elif isinstance(content, list):
+            text_parts: list[str] = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    text_value = item.get("text")
+                    if isinstance(text_value, str) and text_value.strip():
+                        text_parts.append(text_value.strip())
+            if text_parts:
+                user_content = "\n".join(text_parts).strip()
+    return user_content
+
+
+def _format_openai_music_markdown(audio: dict) -> str:
+    """Format a generated Suno clip as assistant markdown text."""
+    title = audio.get("title") or "Untitled"
+    image_url = audio.get("image_url") or ""
+    lyrics = audio.get("lyric") or audio.get("prompt") or "(instrumental / no lyrics returned)"
+    audio_url = audio.get("audio_url") or ""
+    model_name = audio.get("model_name") or ""
+    status = audio.get("status") or "unknown"
+    lines = [f"## Song Title: {title}"]
+    if image_url:
+        lines.append(f"![Song Cover]({image_url})")
+    if model_name:
+        lines.append(f"**Model:** {model_name}")
+    lines.append(f"**Status:** {status}")
+    lines.append("### Lyrics:")
+    lines.append(str(lyrics))
+    if audio_url:
+        lines.append(f"### Listen to the song: {audio_url}")
+    return "\n".join(lines)
+
+
+def _build_openai_chat_completion_response(content: str, model: str) -> dict:
+    """Build a minimal OpenAI-compatible chat completion response."""
+    created = int(time.time())
+    prompt_tokens = 0
+    completion_tokens = max(1, len(content.split()))
+    return {
+        "id": f"chatcmpl-suno-{created}",
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+
+
 @app.post("/api/download-single/{suno_id}")
 async def download_single(suno_id: str, background_tasks: BackgroundTasks):
     """Download a single generation by suno_id."""
@@ -1165,6 +1238,75 @@ async def repair_downloaded_metadata(request: Request, background_tasks: Backgro
         "count": len(candidates),
         "mp3_files": sum(len(item.get("mp3_files", [])) for item in candidates),
     })
+
+
+@app.get("/v1/models")
+async def openai_compatible_models():
+    """Minimal OpenAI-compatible model list for clients expecting /v1/models."""
+    try:
+        client = await get_client()
+        models = await client.get_models()
+    except Exception as e:
+        logger.warning("/v1/models fallback due to error: %s", e)
+        models = []
+
+    if not models:
+        models = [{"external_key": "chirp-v3-5"}]
+
+    data = [
+        OpenAIModelCard(
+            id=model.get("external_key") or model.get("name") or "chirp-v3-5",
+            created=int(time.time()),
+        ).model_dump()
+        for model in models
+    ]
+    return JSONResponse(OpenAIModelListResponse(data=data).model_dump())
+
+
+@app.post("/v1/chat/completions")
+async def openai_compatible_chat_completions(req: OpenAIChatCompletionRequest):
+    """OpenAI-style request shim inspired by gcui-art/suno-api.
+
+    Accepts `messages[]` and maps the last user message into a Suno generation request.
+    Returns a minimal OpenAI-compatible `chat.completion` JSON envelope whose
+    assistant message contains markdown describing the generated song.
+    """
+    if req.stream:
+        return JSONResponse(
+            {"error": "stream=true is not supported by this compatibility endpoint"},
+            status_code=400,
+        )
+
+    prompt = _extract_openai_user_prompt([m.model_dump() for m in req.messages])
+    if not prompt:
+        return JSONResponse({"error": "A user message with content is required"}, status_code=400)
+
+    try:
+        client = await get_client()
+        if req.tags.strip() or req.title.strip() or req.negative_tags.strip():
+            result = await client.custom_generate(
+                prompt=prompt,
+                tags=req.tags.strip(),
+                title=req.title.strip() or "Untitled",
+                negative_tags=req.negative_tags.strip(),
+                make_instrumental=req.make_instrumental,
+                model=req.model,
+            )
+        else:
+            result = await client.generate(
+                prompt=prompt,
+                make_instrumental=req.make_instrumental,
+                model=req.model,
+            )
+    except Exception as e:
+        logger.error("/v1/chat/completions error: %s", e)
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+    if not result:
+        return JSONResponse({"error": "No audio clips were returned"}, status_code=500)
+
+    content = _format_openai_music_markdown(result[0])
+    return JSONResponse(_build_openai_chat_completion_response(content, req.model))
 
 
 @app.post("/api/download-from-history")

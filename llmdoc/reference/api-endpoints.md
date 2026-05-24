@@ -100,6 +100,13 @@
 | `/suno/convert-wav` | POST | WAV 转换 |
 | `/suno/wav-url` | GET | WAV URL |
 
+## OpenAI-Compatible API (`/v1/*`)
+
+| 端点 | 方法 | 功能 |
+|------|------|------|
+| `/v1/models` | GET | 返回 OpenAI 风格模型列表 |
+| `/v1/chat/completions` | POST | 接收 OpenAI 风格 `messages[]` 请求并映射到 Suno 音乐生成 |
+
 ## WebSocket
 
 | 路径 | 功能 |

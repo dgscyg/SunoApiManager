@@ -41,6 +41,15 @@ templates = Jinja2Templates(directory="templates")
 | `/api/suno-history` | GET | 获取 Suno 历史 | - |
 | `/ws` | WS | WebSocket 连接 | - |
 
+### OpenAI-Compatible API (`/v1/*`)
+
+兼容层直接定义在 `app.py`，用于接收 Agent / GPT 风格请求：
+
+| 端点 | 方法 | 功能 |
+|------|------|------|
+| `/v1/models` | GET | 返回简化的 OpenAI 风格模型列表 |
+| `/v1/chat/completions` | POST | 读取最后一个 `role=user` 的消息内容，并映射到 Suno 生成接口 |
+
 ### Suno API (`/suno/*`)
 
 由 `suno_router.py` 提供，见 [Suno API 客户端设计](suno-api-client.md)。
@@ -177,6 +186,12 @@ try:
 except Exception as e:
     return JSONResponse({"error": str(e)}, status_code=500)
 ```
+
+OpenAI 兼容层额外约束：
+
+- `stream=true` 当前返回 400，不支持流式 chunk
+- 必须有至少一条 `role=user` 且可提取文本内容的消息
+- 返回体使用 OpenAI 风格 `chat.completion` 外壳，但 `choices[0].message.content` 为歌曲摘要 markdown
 
 ### Suno API 错误
 

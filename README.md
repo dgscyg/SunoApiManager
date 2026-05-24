@@ -42,6 +42,7 @@ Bulk music generation management tool powered by the Suno API. Upload songs from
 - **Cookie helper** — step-by-step guide with animated demo in Settings
 - Swagger UI (`/docs`) with all Suno API endpoints
 - Dynamic model list (automatically loaded from your Suno account)
+- **OpenAI-style compatibility** — lightweight `/v1/models` and `/v1/chat/completions` adapters for agent/tool integrations
 
 ## Requirements
 

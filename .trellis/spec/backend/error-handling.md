@@ -56,6 +56,16 @@ These steps should:
 
 If `suno_ids` exists but is not a list, return HTTP 400 instead of silently coercing.
 
+### Pattern: compatibility endpoints reject unsupported protocol flags explicitly
+
+For translated endpoints such as `/v1/chat/completions`:
+
+- unsupported `stream=true` -> HTTP 400
+- missing usable `role=user` text message -> HTTP 400
+- upstream Suno failure -> HTTP 500 with logged route context
+
+Do not silently ignore protocol flags that would make clients believe a feature is supported.
+
 ---
 
 ## Common Mistakes

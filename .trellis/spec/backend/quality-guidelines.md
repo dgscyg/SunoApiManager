@@ -38,6 +38,16 @@ If a repair task can be completed from local files, do not refetch from Suno:
 
 The local repair API is for offline metadata correction, not remote re-download.
 
+### Pattern: compatibility endpoints must declare their translation boundary
+
+For compatibility routes such as `/v1/chat/completions`, the code and docs must state clearly:
+
+- which request fields are actually honored
+- which fields are ignored or rejected
+- whether the response is fully compatible or only shape-compatible
+
+Do not present a translated endpoint as a full protocol implementation when it only adapts one use case.
+
 ---
 
 ## Forbidden Patterns
@@ -75,6 +85,11 @@ For changes touching download metadata / repair logic:
 If a new endpoint is added, also verify:
 - request validation behavior
 - success payload shape
+
+For compatibility endpoints, also verify:
+- field extraction from the external request shape
+- translated response shape
+- unsupported flags (such as `stream=true`) fail explicitly
 
 ---
 

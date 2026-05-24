@@ -126,6 +126,29 @@ Manager 下载流程在保存音频后还会写入：
 - `metadata.json` 完整元数据
 - MP3 ID3 标签：标题、艺术家、专辑、歌词、封面
 
+## OpenAI 风格请求兼容
+
+项目提供一个轻量兼容层：
+
+- `GET /v1/models`
+- `POST /v1/chat/completions`
+
+其目标是兼容类似 `gcui-art/suno-api` 的 Agent / GPT 工具接入方式，而不是完整复制 OpenAI 全部聊天语义。
+
+`/v1/chat/completions` 当前行为：
+
+- 从 `messages[]` 中提取最后一个 `role=user` 的文本内容
+- 如请求包含 `tags` / `title` / `negative_tags`，映射到自定义生成
+- 否则映射到普通 `generate`
+- 返回 OpenAI 风格响应壳，真正可消费内容在：
+  - `choices[0].message.content`
+
+限制：
+
+- 不支持 `stream=true`
+- 不返回真正的 token 级 usage 统计
+- 返回内容是歌曲摘要 markdown，而不是通用聊天回答
+
 ### WAV 下载
 
 ```python
@@ -245,3 +268,4 @@ client = await get_client()  # 重新初始化
 4. **自动重试**: 大多数错误会自动重试，无需手动处理
 5. **CAPTCHA**: 让客户端自动处理，除非有特殊需求
 6. **旧文件补写**: 对历史已下载 MP3，可调用 `/api/repair-downloaded-metadata` 用本地 `metadata.json + cover.*` 重新补写歌词与封面，无需重下音频
+7. **Agent 兼容接入**: 如果上游客户端只会发送 OpenAI 风格 `messages[]` 请求，可先接 `/v1/chat/completions`，再逐步迁移到原生 `/suno/*` 端点

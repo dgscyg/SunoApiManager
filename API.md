@@ -228,6 +228,77 @@ Get the CDN URL for the WAV file. Returns `null` if conversion is still in progr
 
 ---
 
+## OpenAI-Compatible Endpoints (`/v1/...`)
+
+Lightweight compatibility layer for clients that expect OpenAI-style request shapes.
+
+### GET `/v1/models`
+
+Returns a simplified OpenAI-style model list.
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "chirp-v3-5",
+      "object": "model",
+      "created": 1710000000,
+      "owned_by": "suno-manager",
+      "permission": []
+    }
+  ]
+}
+```
+
+### POST `/v1/chat/completions`
+
+Accepts an OpenAI-style `messages[]` payload and maps the last `role=user` text message into a Suno generation request.
+
+```json
+// Request
+{
+  "model": "chirp-v3-5",
+  "messages": [
+    { "role": "system", "content": "You are a music generator." },
+    { "role": "user", "content": "Create a dreamy lo-fi instrumental for a rainy night." }
+  ],
+  "make_instrumental": true,
+  "stream": false
+}
+
+// Response
+{
+  "id": "chatcmpl-suno-1710000000",
+  "object": "chat.completion",
+  "created": 1710000000,
+  "model": "chirp-v3-5",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "## Song Title: ..."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 0,
+    "completion_tokens": 42,
+    "total_tokens": 42
+  }
+}
+```
+
+**Notes**
+
+- `stream=true` is not supported and returns HTTP 400.
+- This endpoint is **request-shape compatible**, not a full semantic implementation of OpenAI chat.
+- The useful result is in `choices[0].message.content`, which contains a song summary in markdown.
+
+---
+
 ## Manager API Endpoints (`/api/...`)
 
 Internal management API for Suno Manager. Handles bulk operations, downloads, settings, etc.
