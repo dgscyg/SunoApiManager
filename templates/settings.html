@@ -241,6 +241,18 @@
                         <span class="text-xs text-slate-500 ml-2">ms</span>
                     </div>
                 </div>
+                <div class="pt-3 border-t border-white/5">
+                    <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                        <div>
+                            <div class="text-sm font-medium text-white">Repair Local MP3 Metadata</div>
+                            <div class="text-xs text-slate-400">Use existing <code>metadata.json</code> and <code>cover.*</code> files to batch-fill cover art and lyrics into already-downloaded MP3 files without re-downloading audio.</div>
+                        </div>
+                        <button id="repair-metadata-btn" onclick="repairDownloadedMetadata()" class="px-4 py-2.5 bg-background-dark/50 border border-white/10 rounded-lg text-sm text-slate-200 hover:bg-white/5 transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed">
+                            <span class="material-icons text-base">music_note</span>
+                            Repair Downloaded MP3s
+                        </button>
+                    </div>
+                </div>
             </div>
         </div>
     </div>
@@ -481,6 +493,34 @@
             showToast('Settings saved!', 'success');
         } catch (e) {
             showToast('Failed to save settings', 'error');
+        }
+    }
+
+    async function repairDownloadedMetadata() {
+        const btn = document.getElementById('repair-metadata-btn');
+        if (!btn) return;
+
+        btn.disabled = true;
+        btn.innerHTML = '<span class="material-icons text-base animate-spin">sync</span>Queueing repair...';
+        showToast('Queueing local MP3 metadata repair...', 'info');
+
+        try {
+            const resp = await fetch('/api/repair-downloaded-metadata', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({}),
+            });
+            const data = await resp.json();
+            if (!resp.ok || data.error) {
+                showToast(data.error || 'Failed to queue MP3 metadata repair', 'error');
+            } else {
+                showToast(data.message + (data.mp3_files ? ' (' + data.mp3_files + ' MP3)' : ''), data.count > 0 ? 'success' : 'info');
+            }
+        } catch (e) {
+            showToast('Failed to queue MP3 metadata repair', 'error');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = '<span class="material-icons text-base">music_note</span>Repair Downloaded MP3s';
         }
     }
 </script>

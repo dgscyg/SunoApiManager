@@ -12,17 +12,482 @@ No Gemini API key needed — everything runs locally with ONNX models.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+from importlib.machinery import PathFinder
+import json
 import logging
 import os
+import shutil
+import sys
 import time
+import types
+from enum import Enum
 from pathlib import Path
 from typing import Optional
+
+import httpx
+import yaml
 
 logger = logging.getLogger("suno-manager")
 
 BASE_DIR = Path(__file__).resolve().parent
 DEBUG_DIR = BASE_DIR / "logs" / "captcha_debug"
 DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+MODEL_CACHE_DIR = BASE_DIR / "tmp" / "model_cache"
+HF_HOME_DIR = MODEL_CACHE_DIR / "huggingface"
+HF_HUB_DIR = HF_HOME_DIR / "hub"
+HF_ASSETS_DIR = HF_HOME_DIR / "assets"
+TRANSFORMERS_CACHE_DIR = MODEL_CACHE_DIR / "transformers"
+TORCH_HOME_DIR = MODEL_CACHE_DIR / "torch"
+HCAPTCHA_RELEASES_API = "https://api.github.com/repos/QIN2DIM/hcaptcha-challenger/releases"
+HCAPTCHA_MODEL_TAG_API = (
+    "https://api.github.com/repos/QIN2DIM/hcaptcha-challenger/releases/tags/model"
+)
+HCAPTCHA_OBJECTS_FALLBACKS = (
+    "https://raw.githubusercontent.com/QIN2DIM/hcaptcha-challenger/main/archive/src/objects2023.yaml",
+    "https://raw.githubusercontent.com/QIN2DIM/hcaptcha-challenger/main/archive/src/objects2022.yaml",
+)
+HCAPTCHA_HTTP_HEADERS = {
+    "user-agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) "
+        "Gecko/20100101 Firefox/128.0"
+    )
+}
+
+
+def _install_hcaptcha_compat_shims(modelhub=None) -> None:
+    """Install compatibility shims for botright's legacy hcaptcha imports.
+
+    The currently installed botright package still imports:
+
+    - ``hcaptcha_challenger.agent.AgentV``
+    - ``hcaptcha_challenger.agent.AgentConfig``
+    - ``hcaptcha_challenger.models.ChallengeSignal``
+
+    Newer ``hcaptcha_challenger`` releases moved these internals under
+    ``hcaptcha_challenger.agents.*`` and ``components.middleware``.
+
+    We patch the missing legacy module paths at runtime so the existing
+    Botright-based solve flow can keep using the local model pipeline.
+    """
+
+    agent_spec = importlib.util.find_spec("hcaptcha_challenger.agent")
+    models_spec = importlib.util.find_spec("hcaptcha_challenger.models")
+    if agent_spec is not None and models_spec is not None:
+        return
+
+    if (
+        "hcaptcha_challenger.agent" in sys.modules
+        and "hcaptcha_challenger.models" in sys.modules
+    ):
+        return
+
+    class AgentConfig:
+        """Lightweight compatibility container for legacy botright calls."""
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class ChallengeSignal(str, Enum):
+        SUCCESS = "success"
+        RETRY = "retry"
+        BACKCALL = "backcall"
+
+    class _RoboticArm:
+        def __init__(self, wrapper: "AgentV") -> None:
+            self._wrapper = wrapper
+
+        async def click_checkbox(self) -> None:
+            agent = self._wrapper._materialize_agent()
+            await agent.handle_checkbox()
+
+    class AgentV:
+        """Adapter that maps the old AgentV API onto the new AgentT API."""
+
+        def __init__(self, page, agent_config: Optional[AgentConfig] = None):
+            self.page = page
+            self.agent_config = agent_config or AgentConfig()
+            self._agent = None
+            self.robotic_arm = _RoboticArm(self)
+            self.cr_list = []
+
+        def _materialize_agent(self):
+            if self._agent is None:
+                from hcaptcha_challenger.agents.playwright.control import AgentT
+
+                kwargs = dict(getattr(self.agent_config, "kwargs", {}) or {})
+                if modelhub is not None and "modelhub" not in kwargs:
+                    kwargs["modelhub"] = modelhub
+                self._agent = AgentT.from_page(page=self.page, **kwargs)
+            return self._agent
+
+        async def wait_for_challenge(self) -> ChallengeSignal:
+            agent = self._materialize_agent()
+            result = await agent.execute()
+            self.cr_list = [agent.cr] if getattr(agent, "cr", None) else []
+
+            result_value = getattr(result, "value", str(result)) if result is not None else ""
+            if result_value == ChallengeSignal.SUCCESS.value:
+                return ChallengeSignal.SUCCESS
+            if result_value == ChallengeSignal.RETRY.value:
+                return ChallengeSignal.RETRY
+            return ChallengeSignal.BACKCALL
+
+    agent_module = sys.modules.get("hcaptcha_challenger.agent")
+    if agent_module is None:
+        agent_module = types.ModuleType("hcaptcha_challenger.agent")
+        sys.modules["hcaptcha_challenger.agent"] = agent_module
+    agent_module.AgentV = AgentV
+    agent_module.AgentConfig = AgentConfig
+
+    models_module = sys.modules.get("hcaptcha_challenger.models")
+    if models_module is None:
+        models_module = types.ModuleType("hcaptcha_challenger.models")
+        sys.modules["hcaptcha_challenger.models"] = models_module
+    models_module.ChallengeSignal = ChallengeSignal
+
+    logger.info(
+        "Installed hcaptcha_challenger compatibility shims for botright legacy imports"
+    )
+
+
+def _configure_local_model_cache() -> None:
+    """Use a stable project-local cache for large model downloads."""
+
+    for directory in (
+        MODEL_CACHE_DIR,
+        HF_HOME_DIR,
+        HF_HUB_DIR,
+        HF_ASSETS_DIR,
+        TRANSFORMERS_CACHE_DIR,
+        TORCH_HOME_DIR,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    os.environ.setdefault("HF_HOME", str(HF_HOME_DIR))
+    os.environ.setdefault("HUGGINGFACE_HUB_CACHE", str(HF_HUB_DIR))
+    os.environ.setdefault("HUGGINGFACE_ASSETS_CACHE", str(HF_ASSETS_DIR))
+    os.environ.setdefault("TRANSFORMERS_CACHE", str(TRANSFORMERS_CACHE_DIR))
+    os.environ.setdefault("TORCH_HOME", str(TORCH_HOME_DIR))
+
+
+def _is_valid_hcaptcha_objects_payload(payload) -> bool:
+    if not isinstance(payload, dict):
+        return False
+
+    expected_sections = ("label_alias", "ashes_of_war", "nested_categories", "clip_candidates")
+    return any(isinstance(payload.get(key), dict) and payload.get(key) for key in expected_sections)
+
+
+def _http_get_text(url: str, *, timeout: float = 20.0) -> str:
+    with httpx.Client(
+        headers=HCAPTCHA_HTTP_HEADERS,
+        timeout=timeout,
+        follow_redirects=True,
+        http2=True,
+    ) as client:
+        resp = client.get(url)
+        resp.raise_for_status()
+        return resp.text
+
+
+def _http_get_json(url: str, *, timeout: float = 20.0):
+    with httpx.Client(
+        headers=HCAPTCHA_HTTP_HEADERS,
+        timeout=timeout,
+        follow_redirects=True,
+        http2=True,
+    ) as client:
+        resp = client.get(url)
+        resp.raise_for_status()
+        return resp.json()
+
+
+def _repair_hcaptcha_objects_metadata(modelhub) -> str:
+    """Ensure objects.yaml is a compatible legacy-format manifest.
+
+    The installed `hcaptcha_challenger` version expects the older schema with
+    keys like `label_alias` / `ashes_of_war`. Upstream `from_github_repo()`
+    still points at `main/src/objects.yaml`, which now returns 404.
+
+    We therefore fetch the newest archive manifest that still matches the
+    installed parser contract.
+    """
+
+    objects_path = modelhub.objects_path
+    objects_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if objects_path.exists():
+        try:
+            current_payload = yaml.safe_load(objects_path.read_text(encoding="utf8"))
+        except Exception as exc:
+            logger.warning("Existing hCaptcha objects.yaml is unreadable: %s", exc)
+        else:
+            if _is_valid_hcaptcha_objects_payload(current_payload):
+                logger.info("Using cached compatible hCaptcha objects metadata from %s", objects_path)
+                return "cache"
+            logger.warning("Existing hCaptcha objects.yaml is invalid; refreshing from fallback source")
+
+    last_error: Exception | None = None
+    for candidate_url in HCAPTCHA_OBJECTS_FALLBACKS:
+        try:
+            text = _http_get_text(candidate_url)
+            payload = yaml.safe_load(text)
+            if not _is_valid_hcaptcha_objects_payload(payload):
+                raise ValueError(f"incompatible schema from {candidate_url}")
+            objects_path.write_text(text, encoding="utf8")
+            modelhub.objects_url = candidate_url
+            logger.info("Loaded compatible hCaptcha objects metadata from %s", candidate_url)
+            return candidate_url
+        except Exception as exc:
+            last_error = exc
+            logger.warning("Failed to load hCaptcha objects metadata from %s: %s", candidate_url, exc)
+
+    raise RuntimeError(f"Unable to bootstrap compatible hCaptcha objects metadata: {last_error}")
+
+
+def _repair_hcaptcha_release_assets(modelhub) -> str:
+    """Load the stable `tag=model` GitHub release asset index.
+
+    Upstream `Assets.flush_runtime_assets()` uses `releases[0]`, but the newest
+    code releases have empty `assets`. The ONNX models actually live under the
+    dedicated `tag=model` release.
+    """
+
+    from hcaptcha_challenger.onnx.modelhub import ReleaseAsset
+
+    try:
+        release = _http_get_json(HCAPTCHA_MODEL_TAG_API)
+    except Exception:
+        releases = _http_get_json(HCAPTCHA_RELEASES_API)
+        if not isinstance(releases, list):
+            raise RuntimeError("Unexpected GitHub releases payload for hcaptcha_challenger")
+        release = next((item for item in releases if item.get("tag_name") == "model"), None)
+        if release is None:
+            release = next((item for item in releases if item.get("assets")), None)
+        if release is None:
+            raise RuntimeError("No usable GitHub release with hCaptcha ONNX assets was found")
+
+    assets_payload = release.get("assets") or []
+    if not assets_payload:
+        raise RuntimeError(
+            f"GitHub release {release.get('tag_name') or release.get('name')} contains no ONNX assets"
+        )
+
+    release_tag = release.get("tag_name") or release.get("name") or "unknown"
+    assets_dir = modelhub.assets._assets_dir
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(assets_dir, ignore_errors=True)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    modelhub.assets.release_url = HCAPTCHA_MODEL_TAG_API
+    modelhub.assets._name2asset = {}
+    for asset in assets_payload:
+        release_asset = ReleaseAsset(
+            id=asset["id"],
+            node_id=asset["node_id"],
+            name=asset["name"],
+            size=asset["size"],
+            browser_download_url=asset["browser_download_url"],
+        )
+        modelhub.assets._name2asset[release_asset.name] = release_asset
+
+    assets_cache_path = assets_dir / f"{int(time.time())}.json"
+    assets_cache_path.write_text(
+        json.dumps(
+            {name: release_asset.__dict__ for name, release_asset in modelhub.assets._name2asset.items()},
+            ensure_ascii=True,
+            indent=2,
+        ),
+        encoding="utf8",
+    )
+
+    logger.info(
+        "Loaded hCaptcha ONNX asset index from GitHub release tag=%s (%d assets)",
+        release_tag,
+        len(modelhub.assets._name2asset),
+    )
+    return release_tag
+
+
+def _log_hcaptcha_model_cache_state() -> None:
+    """Log current hCaptcha ONNX model cache state.
+
+    Note: these models are managed by `hcaptcha_challenger` and downloaded from
+    its GitHub release/object registry, not from Hugging Face.
+    """
+
+    spec = importlib.util.find_spec("hcaptcha_challenger.onnx.modelhub")
+    if spec is None or spec.origin is None:
+        logger.info("hCaptcha model cache: modelhub module not found yet")
+        return
+
+    model_dir = Path(spec.origin).resolve().parent / "models"
+    onnx_files = list(model_dir.rglob("*.onnx")) if model_dir.exists() else []
+    logger.info(
+        "hCaptcha model cache: %d onnx files under %s (source=hcaptcha_challenger GitHub assets)",
+        len(onnx_files),
+        model_dir,
+    )
+
+
+def _bootstrap_hcaptcha_modelhub():
+    """Initialize hcaptcha_challenger model metadata before solving.
+
+    This fetches:
+    - objects.yaml task-to-model mappings
+    - GitHub release asset index
+
+    Actual ONNX model binaries remain lazily downloaded by `match_net(...)`
+    when a concrete challenge type is encountered.
+    """
+
+    from hcaptcha_challenger.onnx.modelhub import ModelHub
+
+    modelhub = ModelHub.from_github_repo(lang="en")
+    objects_source = _repair_hcaptcha_objects_metadata(modelhub)
+    release_tag = _repair_hcaptcha_release_assets(modelhub)
+    modelhub.parse_objects()
+
+    logger.info(
+        (
+            "Bootstrapped hCaptcha modelhub "
+            "(objects=%s release=%s labels=%d yolo_models=%d clip_candidates=%d assets=%d)"
+        ),
+        objects_source,
+        release_tag,
+        len(modelhub.label_alias),
+        len(modelhub.ashes_of_war),
+        len(modelhub.clip_candidates),
+        len(modelhub.assets._name2asset),
+    )
+
+    return modelhub
+
+
+def _install_recognizer_lazy_shim() -> None:
+    """Delay reCAPTCHA model loading until it is actually needed.
+
+    `botright.playwright_mock.page` imports `recognizer.agents.playwright.AsyncChallenger`
+    at module import time. The upstream `recognizer` package eagerly imports
+    `Detector`, which preloads CLIP / CLIPSeg models from Hugging Face in
+    background threads.
+
+    For the Suno hCaptcha path this is unrelated work, but it blocks process
+    shutdown and can look like the hCaptcha pipeline itself is failing to
+    download required models. We keep reCAPTCHA support available while making
+    the heavy detector load lazy.
+    """
+
+    if "recognizer" in sys.modules:
+        return
+
+    recognizer_spec = PathFinder.find_spec("recognizer", sys.path)
+    recognizer_paths = list(recognizer_spec.submodule_search_locations or []) if recognizer_spec else []
+    if not recognizer_paths:
+        return
+
+    recognizer_root = Path(recognizer_paths[0]).resolve()
+    agents_dir = recognizer_root / "agents"
+    playwright_dir = agents_dir / "playwright"
+    async_control_path = playwright_dir / "async_control.py"
+    sync_control_path = playwright_dir / "sync_control.py"
+
+    if not async_control_path.exists():
+        return
+
+    agents_paths = [str(agents_dir)]
+    playwright_dir_str = str(playwright_dir)
+
+    recognizer_module = types.ModuleType("recognizer")
+    recognizer_module.__package__ = "recognizer"
+    recognizer_module.__path__ = [str(recognizer_root)]
+    recognizer_module.VERSION = "lazy-shim"
+
+    def _recognizer_getattr(name: str):
+        if name == "Detector":
+            from importlib import import_module
+
+            detector_mod = import_module("recognizer.components.detector")
+            return detector_mod.Detector
+        raise AttributeError(name)
+
+    recognizer_module.__getattr__ = _recognizer_getattr
+
+    agents_module = types.ModuleType("recognizer.agents")
+    agents_module.__package__ = "recognizer.agents"
+    agents_module.__path__ = agents_paths
+
+    def _load_private_module(module_name: str, file_path: str):
+        module = sys.modules.get(module_name)
+        if module is not None:
+            return module
+
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load {module_name} from {file_path}")
+
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    class AsyncChallenger:
+        def __init__(self, *args, **kwargs):
+            self._args = args
+            self._kwargs = kwargs
+            self._real = None
+
+        def _materialize(self):
+            if self._real is None:
+                real_mod = _load_private_module(
+                    "_recognizer_real_async_control",
+                    str(async_control_path),
+                )
+                self._real = real_mod.AsyncChallenger(*self._args, **self._kwargs)
+            return self._real
+
+        async def solve_recaptcha(self):
+            return await self._materialize().solve_recaptcha()
+
+        def __getattr__(self, item):
+            return getattr(self._materialize(), item)
+
+    class SyncChallenger:
+        def __init__(self, *args, **kwargs):
+            self._args = args
+            self._kwargs = kwargs
+            self._real = None
+
+        def _materialize(self):
+            if self._real is None:
+                if not sync_control_path.exists():
+                    raise ImportError("recognizer sync_control not available")
+                real_mod = _load_private_module(
+                    "_recognizer_real_sync_control",
+                    str(sync_control_path),
+                )
+                self._real = real_mod.SyncChallenger(*self._args, **self._kwargs)
+            return self._real
+
+        def solve_recaptcha(self):
+            return self._materialize().solve_recaptcha()
+
+        def __getattr__(self, item):
+            return getattr(self._materialize(), item)
+
+    playwright_module = types.ModuleType("recognizer.agents.playwright")
+    playwright_module.__package__ = "recognizer.agents.playwright"
+    playwright_module.__path__ = [playwright_dir_str]
+    playwright_module.AsyncChallenger = AsyncChallenger
+    playwright_module.SyncChallenger = SyncChallenger
+    playwright_module.__all__ = ["AsyncChallenger", "SyncChallenger"]
+
+    sys.modules["recognizer"] = recognizer_module
+    sys.modules["recognizer.agents"] = agents_module
+    sys.modules["recognizer.agents.playwright"] = playwright_module
+
+    logger.info("Installed recognizer lazy shim to defer reCAPTCHA model preloading")
 
 
 def _parse_cookie_string(raw: str) -> list[dict]:
@@ -145,6 +610,11 @@ class CaptchaSolver:
         5. page.solve_hcaptcha() — Botright handles everything
         6. Return captcha token
         """
+        _configure_local_model_cache()
+        _install_recognizer_lazy_shim()
+        _log_hcaptcha_model_cache_state()
+        modelhub = _bootstrap_hcaptcha_modelhub()
+        _install_hcaptcha_compat_shims(modelhub=modelhub)
         import botright
 
         raw_cookie = self.suno_client._serialize_cookies()
@@ -160,8 +630,7 @@ class CaptchaSolver:
             if proxy_str:
                 browser_kwargs["proxy"] = proxy_str
 
-            browser = await botright_client.new_browser(**browser_kwargs)
-            context = await browser.new_context(locale="en-US")
+            context = await botright_client.new_browser(**browser_kwargs)
             page = await context.new_page()
 
             # Inject Suno session cookies

@@ -24,6 +24,13 @@ import database as db
 from suno_api import get_client, reset_client
 import audio_analyzer
 
+try:
+    from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TALB, TCON, TDRC, TIT2, TPE1, USLT
+    MUTAGEN_AVAILABLE = True
+except Exception:
+    APIC = ID3 = ID3NoHeaderError = TALB = TCON = TDRC = TIT2 = TPE1 = USLT = None
+    MUTAGEN_AVAILABLE = False
+
 load_dotenv()
 
 # Suppress noisy pydub RuntimeWarnings on missing ffmpeg/ffprobe
@@ -616,6 +623,8 @@ async def download_songs_task(generations: list):
 
             audio_url = gen["audio_url"]  # e.g. https://cdn1.suno.ai/{id}.mp3
             downloaded_paths = []
+            mp3_path = ""
+            cover_path = None
 
             def _make_progress_cb(suno_id: str):
                 """Create a progress callback bound to a specific suno_id."""
@@ -689,6 +698,19 @@ async def download_songs_task(generations: list):
                 _write_metadata_json(song_dir, gen, song_data, raw_clip)
             except Exception as meta_err:
                 logger.warning(f"Could not write metadata.json for {gen['title']}: {meta_err}")
+
+            # ── Embed MP3 cover art + lyrics ──
+            try:
+                if mp3_path and os.path.exists(mp3_path):
+                    _embed_mp3_metadata(
+                        mp3_path=mp3_path,
+                        gen=gen,
+                        song_data=song_data,
+                        raw_clip=raw_clip,
+                        cover_path=cover_path or _find_cover_file(song_dir),
+                    )
+            except Exception as tag_err:
+                logger.warning(f"Could not embed MP3 tags for {gen['title']}: {tag_err}")
 
             # ── Store first downloaded path as the main file_path ──
             main_path = downloaded_paths[0] if downloaded_paths else ""
@@ -844,6 +866,254 @@ def _write_metadata_json(song_dir: str, gen: dict, song_data: dict | None, raw_c
         json.dump(metadata, f, indent=2, ensure_ascii=False, default=str)
 
 
+def _find_cover_file(song_dir: str) -> str | None:
+    """Return the first downloaded cover file path under a song directory."""
+    for name in ("cover.jpeg", "cover.jpg", "cover.png", "cover.webp"):
+        path = os.path.join(song_dir, name)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _find_mp3_files(song_dir: str) -> list[str]:
+    """Return all MP3 files under a song directory."""
+    mp3_files: list[str] = []
+    if not os.path.isdir(song_dir):
+        return mp3_files
+
+    for name in sorted(os.listdir(song_dir)):
+        path = os.path.join(song_dir, name)
+        if os.path.isfile(path) and name.lower().endswith(".mp3"):
+            mp3_files.append(path)
+    return mp3_files
+
+
+def _get_cover_mime(cover_path: str) -> str:
+    ext = Path(cover_path).suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if ext == ".png":
+        return "image/png"
+    if ext == ".webp":
+        return "image/webp"
+    return "application/octet-stream"
+
+
+def _collect_song_lyrics(song_data: dict | None, raw_clip: dict | None) -> str:
+    lyrics = ""
+    if song_data:
+        lyrics = (song_data.get("lyrics") or "").strip()
+    if not lyrics and raw_clip:
+        meta = raw_clip.get("metadata", {}) or {}
+        lyrics = (meta.get("prompt") or "").strip()
+    return lyrics
+
+
+def _collect_song_tags(song_data: dict | None, raw_clip: dict | None) -> str:
+    tags = ""
+    if song_data:
+        tags = (song_data.get("tags") or "").strip()
+    if not tags and raw_clip:
+        meta = raw_clip.get("metadata", {}) or {}
+        tags = (meta.get("tags") or "").strip()
+    return tags
+
+
+def _embed_mp3_metadata(
+    mp3_path: str,
+    gen: dict,
+    song_data: dict | None,
+    raw_clip: dict | None,
+    cover_path: str | None = None,
+)-> bool:
+    """Embed ID3 metadata, cover art, and lyrics into a downloaded MP3."""
+    if not MUTAGEN_AVAILABLE:
+        logger.warning("mutagen is not available; skipping MP3 tag embedding for %s", mp3_path)
+        return False
+    if not os.path.exists(mp3_path):
+        return False
+
+    try:
+        try:
+            tags = ID3(mp3_path)
+        except ID3NoHeaderError:
+            tags = ID3()
+
+        title = (gen.get("title") or (song_data or {}).get("title") or "Untitled").strip()
+        model_name = ""
+        if raw_clip:
+            model_name = (raw_clip.get("model_name") or "").strip()
+        if not model_name and song_data:
+            model_name = (song_data.get("model") or "").strip()
+        artist_text = f"Suno ({model_name})" if model_name else "Suno"
+
+        genre_text = _collect_song_tags(song_data, raw_clip)
+        lyrics_text = _collect_song_lyrics(song_data, raw_clip)
+        created_at = (gen.get("created_at") or (song_data or {}).get("created_at") or "").strip()
+
+        tags.delall("TIT2")
+        tags.add(TIT2(encoding=3, text=title))
+
+        tags.delall("TPE1")
+        tags.add(TPE1(encoding=3, text=artist_text))
+
+        tags.delall("TALB")
+        tags.add(TALB(encoding=3, text="Suno Downloads"))
+
+        tags.delall("TCON")
+        if genre_text:
+            tags.add(TCON(encoding=3, text=genre_text))
+
+        tags.delall("TDRC")
+        if created_at:
+            tags.add(TDRC(encoding=3, text=created_at))
+
+        tags.delall("USLT")
+        if lyrics_text:
+            tags.add(USLT(encoding=3, lang="eng", desc="Lyrics", text=lyrics_text))
+
+        if cover_path and os.path.exists(cover_path):
+            try:
+                with open(cover_path, "rb") as f:
+                    cover_data = f.read()
+                if cover_data:
+                    tags.delall("APIC")
+                    tags.add(
+                        APIC(
+                            encoding=3,
+                            mime=_get_cover_mime(cover_path),
+                            type=3,
+                            desc="Cover",
+                            data=cover_data,
+                        )
+                    )
+            except Exception as cover_err:
+                logger.warning("Could not embed cover art into %s: %s", mp3_path, cover_err)
+
+        tags.save(mp3_path, v2_version=3)
+        logger.info("Embedded MP3 metadata: %s", mp3_path)
+        return True
+    except Exception as e:
+        logger.warning("Could not embed MP3 metadata for %s: %s", mp3_path, e)
+        return False
+
+
+def _load_downloaded_metadata_bundle(song_dir: str) -> tuple[dict, dict | None, dict | None] | None:
+    """Load gen/song/raw metadata from a downloaded song folder."""
+    meta_path = os.path.join(song_dir, "metadata.json")
+    if not os.path.exists(meta_path):
+        return None
+
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except Exception as e:
+        logger.warning("Could not read metadata.json from %s: %s", song_dir, e)
+        return None
+
+    if not isinstance(payload, dict):
+        logger.warning("Invalid metadata.json payload in %s", song_dir)
+        return None
+
+    song_data = payload.get("song") if isinstance(payload.get("song"), dict) else None
+    raw_clip = payload.get("suno_raw") if isinstance(payload.get("suno_raw"), dict) else None
+
+    gen = {
+        "suno_id": payload.get("suno_id") or ((raw_clip or {}).get("id") if raw_clip else "") or "",
+        "title": payload.get("title") or ((song_data or {}).get("title") if song_data else "") or ((raw_clip or {}).get("title") if raw_clip else "") or os.path.basename(song_dir),
+        "audio_url": payload.get("audio_url") or "",
+        "image_url": payload.get("image_url") or "",
+        "video_url": payload.get("video_url") or "",
+        "duration": payload.get("duration"),
+        "created_at": payload.get("created_at") or ((song_data or {}).get("created_at") if song_data else "") or "",
+    }
+    return gen, song_data, raw_clip
+
+
+def _collect_local_mp3_repair_candidates(download_dir: str, target_suno_ids: set[str] | None = None) -> list[dict]:
+    """Scan the download directory for MP3 folders that can have tags repaired locally."""
+    candidates: list[dict] = []
+    if not os.path.isdir(download_dir):
+        return candidates
+
+    for entry in sorted(os.scandir(download_dir), key=lambda item: item.name.lower()):
+        if not entry.is_dir():
+            continue
+
+        bundle = _load_downloaded_metadata_bundle(entry.path)
+        if not bundle:
+            continue
+
+        gen, song_data, raw_clip = bundle
+        suno_id = str(gen.get("suno_id") or "").strip()
+        if target_suno_ids is not None and suno_id not in target_suno_ids:
+            continue
+
+        mp3_files = _find_mp3_files(entry.path)
+        if not mp3_files:
+            continue
+
+        candidates.append({
+            "song_dir": entry.path,
+            "gen": gen,
+            "song_data": song_data,
+            "raw_clip": raw_clip,
+            "cover_path": _find_cover_file(entry.path),
+            "mp3_files": mp3_files,
+        })
+
+    return candidates
+
+
+def _repair_local_mp3_metadata_candidates(candidates: list[dict]) -> dict:
+    """Repair ID3 tags for already-downloaded MP3 files using local metadata + cover files."""
+    total_files = sum(len(item.get("mp3_files", [])) for item in candidates)
+    repaired = 0
+    failed = 0
+    processed = 0
+
+    for item in candidates:
+        gen = item.get("gen") or {}
+        song_data = item.get("song_data")
+        raw_clip = item.get("raw_clip")
+        cover_path = item.get("cover_path")
+        mp3_files = item.get("mp3_files") or []
+        sid = str(gen.get("suno_id") or os.path.basename(str(item.get("song_dir") or "")) or "local-repair")
+        title = str(gen.get("title") or sid)
+
+        for mp3_path in mp3_files:
+            processed += 1
+            progress = (processed - 1) / max(total_files, 1)
+            _set_progress(sid, "repairing", progress, f"Repairing MP3 metadata ({processed}/{total_files})...")
+            ok = _embed_mp3_metadata(
+                mp3_path=mp3_path,
+                gen=gen,
+                song_data=song_data,
+                raw_clip=raw_clip,
+                cover_path=cover_path,
+            )
+            if ok:
+                repaired += 1
+                _set_progress(sid, "complete", 1.0, "MP3 metadata repaired")
+            else:
+                failed += 1
+                _set_progress(sid, "error", 0.0, f"MP3 metadata repair failed for {title}")
+
+    logger.info(
+        "Local MP3 metadata repair finished (folders=%d mp3_files=%d repaired=%d failed=%d)",
+        len(candidates),
+        total_files,
+        repaired,
+        failed,
+    )
+    return {
+        "folders": len(candidates),
+        "mp3_files": total_files,
+        "repaired": repaired,
+        "failed": failed,
+    }
+
+
 @app.post("/api/download-single/{suno_id}")
 async def download_single(suno_id: str, background_tasks: BackgroundTasks):
     """Download a single generation by suno_id."""
@@ -860,6 +1130,41 @@ async def download_single(suno_id: str, background_tasks: BackgroundTasks):
 
     background_tasks.add_task(download_songs_task, [{**gen, "title": title}])
     return JSONResponse({"message": "Download started"})
+
+
+@app.post("/api/repair-downloaded-metadata")
+async def repair_downloaded_metadata(request: Request, background_tasks: BackgroundTasks):
+    """Repair cover art + lyrics tags for already-downloaded MP3 files using local metadata."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+
+    requested_ids = data.get("suno_ids", []) if isinstance(data, dict) else []
+    if requested_ids and not isinstance(requested_ids, list):
+        return JSONResponse({"error": "suno_ids must be a list"}, status_code=400)
+
+    target_suno_ids = {str(item).strip() for item in requested_ids if str(item).strip()} if requested_ids else None
+    download_dir = db.get_setting("download_dir", "./downloads")
+    candidates = _collect_local_mp3_repair_candidates(download_dir, target_suno_ids=target_suno_ids)
+
+    if not candidates:
+        return JSONResponse({
+            "message": "No local MP3 files found that can be repaired",
+            "count": 0,
+        })
+
+    background_tasks.add_task(_repair_local_mp3_metadata_candidates, candidates)
+    logger.info(
+        "Queued local MP3 metadata repair for %d folders (%d mp3 files)",
+        len(candidates),
+        sum(len(item.get("mp3_files", [])) for item in candidates),
+    )
+    return JSONResponse({
+        "message": f"Queued MP3 metadata repair for {len(candidates)} folders",
+        "count": len(candidates),
+        "mp3_files": sum(len(item.get("mp3_files", [])) for item in candidates),
+    })
 
 
 @app.post("/api/download-from-history")
@@ -1052,6 +1357,8 @@ async def redownload_task(gen: dict, fmt: str):
 
         audio_url = gen["audio_url"]
         downloaded_paths = []
+        mp3_path = ""
+        cover_path = None
 
         # ── Download MP3 ──
         if fmt in ("mp3", "both"):
@@ -1118,6 +1425,19 @@ async def redownload_task(gen: dict, fmt: str):
             _write_metadata_json(song_dir, gen, song_data, raw_clip)
         except Exception:
             pass
+
+        # ── Embed MP3 cover art + lyrics ──
+        try:
+            if mp3_path and os.path.exists(mp3_path):
+                _embed_mp3_metadata(
+                    mp3_path=mp3_path,
+                    gen=gen,
+                    song_data=song_data,
+                    raw_clip=raw_clip,
+                    cover_path=cover_path or _find_cover_file(song_dir),
+                )
+        except Exception as tag_err:
+            logger.warning(f"Could not embed MP3 tags during re-download for {gen['title']}: {tag_err}")
 
         # ── Store path and mark downloaded ──
         main_path = downloaded_paths[0] if downloaded_paths else ""

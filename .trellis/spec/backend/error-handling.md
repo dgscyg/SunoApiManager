@@ -1,0 +1,71 @@
+# Error Handling
+
+> How errors are handled in this project.
+
+---
+
+## Overview
+
+`app.py` uses endpoint-local `try/except` blocks and returns `JSONResponse` for manager APIs. Background tasks log warnings for recoverable side effects and continue downloading whenever the core audio file is already usable.
+
+---
+
+## API Error Responses
+
+### Manager API pattern
+
+- Validation / missing input -> `JSONResponse({"error": ...}, status_code=400)`
+- Not found -> `JSONResponse({"error": ...}, status_code=404)`
+- Unexpected task/endpoint exception -> `JSONResponse({"error": str(e)}, status_code=500)`
+
+### Background task pattern
+
+- Download tasks use `_set_progress(suno_id, "error", 0.0, message)` for per-song failures
+- Recoverable sub-steps must log `warning` and continue:
+  - clip metadata fetch failure
+  - cover download failure
+  - `info.txt` / `metadata.json` write failure
+  - MP3 tag embedding failure
+- Only the outer task exception should mark the download as failed
+
+---
+
+## Error Handling Patterns
+
+### Pattern: keep audio download success independent from metadata enrichment
+
+If MP3/WAV download succeeded, later enrichment steps must not abort the whole download:
+
+- cover file download
+- `metadata.json` write
+- `info.txt` write
+- ID3 cover / lyrics embedding
+- local MP3 metadata repair
+
+These steps should:
+1. catch their own exception
+2. log a warning with file/title context
+3. leave the downloaded audio file intact
+
+### Pattern: local repair endpoints validate request shape first
+
+`POST /api/repair-downloaded-metadata` accepts:
+
+- `{}` for full local scan
+- `{"suno_ids": ["..."]}` for targeted repair
+
+If `suno_ids` exists but is not a list, return HTTP 400 instead of silently coercing.
+
+---
+
+## Common Mistakes
+
+### Mistake: treating tag embedding as part of the critical download path
+
+Wrong:
+- let ID3/APIC/USLT write failures abort the whole download task
+
+Correct:
+- log warning
+- keep MP3 downloaded
+- allow later repair via `/api/repair-downloaded-metadata`
