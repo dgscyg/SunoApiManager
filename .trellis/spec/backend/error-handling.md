@@ -66,6 +66,18 @@ For translated endpoints such as `/v1/chat/completions`:
 
 Do not silently ignore protocol flags that would make clients believe a feature is supported.
 
+### Pattern: config file I/O must use explicit UTF-8 on Windows
+
+For any endpoint that reads or writes `config.yaml`:
+
+- always open with `encoding="utf-8"`
+- when writing YAML, prefer structured `yaml.safe_dump(...)` over regex line replacement
+
+Reason:
+- Windows process default encoding may be GBK
+- existing config comments or values may contain UTF-8 punctuation / emoji
+- implicit default decoding can fail before the actual update logic runs
+
 ---
 
 ## Common Mistakes

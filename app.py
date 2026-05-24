@@ -1898,29 +1898,24 @@ async def update_cookie(request: Request):
         return JSONResponse({"error": "Cookie value is required"}, status_code=400)
 
     try:
-        # Update config.yaml
+        # Update config.yaml using explicit UTF-8 read/write and structured YAML edits.
+        # On Windows, relying on the process default encoding (often GBK) can fail
+        # when the config contains UTF-8-only punctuation or emoji.
         config_path = os.path.join(os.path.dirname(__file__), "config.yaml")
-        with open(config_path, "r") as f:
-            cfg_content = f.read()
-
-        # Replace existing cookie line or add it
-        import re as re_mod
-        if re_mod.search(r'^\s*cookie:', cfg_content, re_mod.MULTILINE):
-            cfg_content = re_mod.sub(
-                r'(^\s*cookie:).*$',
-                f'\\1 "{new_cookie}"',
-                cfg_content,
-                count=1,
-                flags=re_mod.MULTILINE,
-            )
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
+                cfg = yaml.safe_load(f) or {}
+                if not isinstance(cfg, dict):
+                    cfg = {}
         else:
-            cfg_content = cfg_content.replace(
-                "suno_api:",
-                f'suno_api:\n  cookie: "{new_cookie}"',
-            )
+            cfg = {}
 
-        with open(config_path, "w") as f:
-            f.write(cfg_content)
+        if "suno_api" not in cfg or not isinstance(cfg.get("suno_api"), dict):
+            cfg["suno_api"] = {}
+        cfg["suno_api"]["cookie"] = new_cookie
+
+        with open(config_path, "w", encoding="utf-8", newline="\n") as f:
+            yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False)
 
         # Update in-memory config
         if "suno_api" not in config:
