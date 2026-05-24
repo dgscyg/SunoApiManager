@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 from importlib.machinery import PathFinder
+from importlib.machinery import ModuleSpec
 import json
 import logging
 import os
@@ -55,6 +56,94 @@ HCAPTCHA_HTTP_HEADERS = {
 }
 
 
+def _load_botright_browser_path() -> str:
+    """Load an explicit Chromium-family executable path for Botright, if configured.
+
+    Priority:
+    1. config.yaml -> suno_api.botright_browser_path
+    2. SUNO_BOTRIGHT_BROWSER_PATH env var
+    """
+    try:
+        config_path = BASE_DIR / "config.yaml"
+        if config_path.exists():
+            cfg = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            configured = (cfg.get("suno_api", {}) or {}).get("botright_browser_path", "")
+            if configured:
+                return str(configured).strip()
+    except Exception as exc:
+        logger.warning("Could not read botright_browser_path from config.yaml: %s", exc)
+
+    return (os.getenv("SUNO_BOTRIGHT_BROWSER_PATH", "") or "").strip()
+
+
+def _install_botright_warning_patch() -> None:
+    """Suppress Botright's direct console warning about missing Ungoogled Chromium.
+
+    The package prints a raw ANSI warning from `Botright.get_browser_engine()`.
+    We keep the same browser selection logic, but downgrade the message into our
+    structured logger so service logs stay clean.
+    """
+    try:
+        import botright.botright as botright_core
+    except Exception:
+        return
+
+    original = getattr(botright_core.Botright, "get_browser_engine", None)
+    if original is None or getattr(original, "_suno_patched", False):
+        return
+
+    def patched_get_browser_engine():
+        import browsers
+
+        pw_browsers = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+        if pw_browsers:
+            import glob
+
+            matches = glob.glob(os.path.join(pw_browsers, "chromium-*/chrome-linux*/chrome"))
+            if matches:
+                return {
+                    "browser_type": "chromium",
+                    "path": matches[0],
+                    "display_name": "Playwright Chromium",
+                    "version": "bundled",
+                }
+
+        explicit_browser_path = _load_botright_browser_path()
+        if explicit_browser_path:
+            if os.path.exists(explicit_browser_path):
+                logger.info("Using configured Botright browser path: %s", explicit_browser_path)
+                return {
+                    "browser_type": "chromium",
+                    "path": explicit_browser_path,
+                    "display_name": "Configured Chromium",
+                    "version": "configured",
+                }
+            logger.warning(
+                "Configured botright_browser_path does not exist: %s",
+                explicit_browser_path,
+            )
+
+        if chromium := browsers.get("chromium"):
+            return chromium
+
+        logger.info(
+            "Ungoogled Chromium not found; Botright will fall back to another Chromium-based browser"
+        )
+
+        if chrome := browsers.get("chrome"):
+            return chrome
+
+        not_supported = ["firefox", "msie", "opera", "msedge"]
+        for browser_engine in browsers.browsers():
+            if browser_engine["browser_type"] not in not_supported:
+                return browser_engine
+
+        raise EnvironmentError("No Chromium based browser found")
+
+    patched_get_browser_engine._suno_patched = True  # type: ignore[attr-defined]
+    botright_core.Botright.get_browser_engine = staticmethod(patched_get_browser_engine)
+
+
 def _install_hcaptcha_compat_shims(modelhub=None) -> None:
     """Install compatibility shims for botright's legacy hcaptcha imports.
 
@@ -71,8 +160,14 @@ def _install_hcaptcha_compat_shims(modelhub=None) -> None:
     Botright-based solve flow can keep using the local model pipeline.
     """
 
-    agent_spec = importlib.util.find_spec("hcaptcha_challenger.agent")
-    models_spec = importlib.util.find_spec("hcaptcha_challenger.models")
+    try:
+        agent_spec = importlib.util.find_spec("hcaptcha_challenger.agent")
+    except ValueError:
+        agent_spec = None
+    try:
+        models_spec = importlib.util.find_spec("hcaptcha_challenger.models")
+    except ValueError:
+        models_spec = None
     if agent_spec is not None and models_spec is not None:
         return
 
@@ -137,6 +232,8 @@ def _install_hcaptcha_compat_shims(modelhub=None) -> None:
     if agent_module is None:
         agent_module = types.ModuleType("hcaptcha_challenger.agent")
         sys.modules["hcaptcha_challenger.agent"] = agent_module
+    if getattr(agent_module, "__spec__", None) is None:
+        agent_module.__spec__ = ModuleSpec("hcaptcha_challenger.agent", loader=None)
     agent_module.AgentV = AgentV
     agent_module.AgentConfig = AgentConfig
 
@@ -144,6 +241,8 @@ def _install_hcaptcha_compat_shims(modelhub=None) -> None:
     if models_module is None:
         models_module = types.ModuleType("hcaptcha_challenger.models")
         sys.modules["hcaptcha_challenger.models"] = models_module
+    if getattr(models_module, "__spec__", None) is None:
+        models_module.__spec__ = ModuleSpec("hcaptcha_challenger.models", loader=None)
     models_module.ChallengeSignal = ChallengeSignal
 
     logger.info(
@@ -615,6 +714,7 @@ class CaptchaSolver:
         _log_hcaptcha_model_cache_state()
         modelhub = _bootstrap_hcaptcha_modelhub()
         _install_hcaptcha_compat_shims(modelhub=modelhub)
+        _install_botright_warning_patch()
         import botright
 
         raw_cookie = self.suno_client._serialize_cookies()
@@ -675,24 +775,16 @@ class CaptchaSolver:
 
             await self._close_popups(page)
             await page.wait_for_timeout(2000)
+            await self._handle_cloudflare_gate(page)
 
             # Check if we're logged in (no "Log in" button)
             await self._ensure_logged_in(page)
 
-            # Trigger hCaptcha by typing prompt and clicking Create
-            await self._trigger_create_button(page)
-            await page.wait_for_timeout(3000)
-
-            # Botright's built-in solver — handles everything automatically
-            logger.info("Starting Botright solve_hcaptcha()...")
-            try:
-                captcha_token = await asyncio.wait_for(
-                    page.solve_hcaptcha(),
-                    timeout=120,
-                )
-            except asyncio.TimeoutError:
-                logger.error("Botright solve_hcaptcha timed out after 120s")
-                return None
+            captcha_token = await self._attempt_hcaptcha_solve(page)
+            if not captcha_token:
+                await self._trigger_create_button(page)
+                await page.wait_for_timeout(3000)
+                captcha_token = await self._attempt_hcaptcha_solve(page)
 
             if captcha_token:
                 logger.info(f"Botright returned captcha token ({len(captcha_token)} chars)")
@@ -738,6 +830,18 @@ class CaptchaSolver:
             except Exception:
                 pass
 
+    async def _attempt_hcaptcha_solve(self, page) -> Optional[str]:
+        """Try Botright's built-in hCaptcha solver once."""
+        logger.info("Starting Botright solve_hcaptcha()...")
+        try:
+            return await asyncio.wait_for(page.solve_hcaptcha(), timeout=120)
+        except asyncio.TimeoutError:
+            logger.error("Botright solve_hcaptcha timed out after 120s")
+            return None
+        except Exception as exc:
+            logger.warning("Botright solve_hcaptcha raised %s: %s", type(exc).__name__, exc)
+            return None
+
     async def _ensure_logged_in(self, page):
         """Check if we're logged in; if not, try to recover."""
         login_selectors = [
@@ -753,6 +857,67 @@ class CaptchaSolver:
             except Exception:
                 pass
         logger.info("Logged-in state confirmed")
+
+    async def _handle_cloudflare_gate(self, page):
+        """Detect Cloudflare/Turnstile interstitials and wait for Botright stealth to pass them.
+
+        Botright claims compatibility with Cloudflare Turnstile / interstitial pages
+        through its stealth browser layer, but there is no dedicated public
+        `solve_turnstile()` API in this build. So here we only:
+        1. detect common CF gate markers
+        2. wait for automatic clearance / navigation recovery
+        3. continue normal hCaptcha flow afterwards
+        """
+        try:
+            title = await page.title()
+        except Exception:
+            title = ""
+
+        marker_selectors = [
+            'text="Just a moment..."',
+            'text="Verifying you are human"',
+            'iframe[src*="challenge-platform"]',
+            'iframe[src*="turnstile"]',
+            '[data-sitekey][data-callback]',
+            '[name="cf-turnstile-response"]',
+            '#challenge-stage',
+        ]
+
+        detected = False
+        lowered_title = title.lower()
+        if "just a moment" in lowered_title or "attention required" in lowered_title:
+            detected = True
+        else:
+            for selector in marker_selectors:
+                try:
+                    if await page.locator(selector).first.is_visible(timeout=1500):
+                        detected = True
+                        break
+                except Exception:
+                    continue
+
+        if not detected:
+            return
+
+        logger.info("Cloudflare/Turnstile gate detected — waiting for automatic clearance")
+
+        for attempt in range(24):
+            await page.wait_for_timeout(2500)
+            try:
+                current_url = page.url
+            except Exception:
+                current_url = ""
+
+            try:
+                current_title = (await page.title()).lower()
+            except Exception:
+                current_title = ""
+
+            if "/create" in current_url and "just a moment" not in current_title and "attention required" not in current_title:
+                logger.info("Cloudflare/Turnstile gate cleared automatically")
+                return
+
+        logger.warning("Cloudflare/Turnstile gate did not clear within wait window")
 
     async def _trigger_create_button(self, page):
         """Type a prompt and click Create to trigger hCaptcha challenge."""
@@ -780,13 +945,45 @@ class CaptchaSolver:
             except Exception:
                 continue
 
-        # Click Create button
+        # Click Create / Generate style button
         button_selectors = [
             'button[aria-label="Create"]',
             'button:has-text("Create")',
             '[role="button"]:has-text("Create")',
             'button[aria-label*="Generate" i]',
+            'button:has-text("Generate")',
+            '[role="button"]:has-text("Generate")',
+            'button:has-text("Make")',
+            '[role="button"]:has-text("Make")',
+            'button:has-text("Song")',
+            '[role="button"]:has-text("Song")',
+            'button:has-text("Audio")',
+            '[role="button"]:has-text("Audio")',
+            'button[type="submit"]',
+            '[role="button"]',
         ]
+
+        try:
+            button_snapshot = await page.locator('button, [role="button"]').evaluate_all(
+                """els => els.slice(0, 120).map(el => ({
+                    text: (el.innerText || el.textContent || '').trim(),
+                    aria: el.getAttribute('aria-label'),
+                    disabled: el.hasAttribute('disabled'),
+                    cls: el.className,
+                })).filter(x => x.text || x.aria)"""
+            )
+            interesting = [
+                b for b in button_snapshot
+                if any(
+                    key in ((b.get("text") or "") + " " + (b.get("aria") or "")).lower()
+                    for key in ("create", "generate", "make", "song", "audio")
+                )
+            ]
+            if interesting:
+                logger.info("Visible action button candidates: %s", interesting[:8])
+        except Exception:
+            pass
+
         for selector in button_selectors:
             try:
                 button = page.locator(selector).first
@@ -797,7 +994,24 @@ class CaptchaSolver:
             except Exception:
                 continue
 
-        logger.warning("Could not find Create button — hCaptcha may not trigger")
+        # Fallback: if an hCaptcha widget is already present, try clicking its checkbox area directly.
+        hcaptcha_selectors = [
+            'iframe[src*="hcaptcha"]',
+            '.h-captcha',
+            '[data-sitekey]',
+            '#checkbox',
+        ]
+        for selector in hcaptcha_selectors:
+            try:
+                locator = page.locator(selector).first
+                if await locator.is_visible(timeout=2500):
+                    await locator.click(force=True)
+                    logger.info("Clicked hCaptcha widget fallback trigger")
+                    return
+            except Exception:
+                continue
+
+        logger.warning("Could not find Create button or hCaptcha trigger — hCaptcha may not trigger")
 
     def invalidate_token(self):
         self._cached_token = None

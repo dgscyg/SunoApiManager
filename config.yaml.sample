@@ -9,6 +9,11 @@ suno_api:
   # Multiple proxies (comma/semicolon separated for rotation):
   #   proxy_url: "http://p1:8080,http://p2:8081,socks5://p3:1080"
   proxy_url: ""
+  # Optional explicit Chromium-family executable path for Botright CAPTCHA solving.
+  # Recommended when using portable Ungoogled Chromium on Windows.
+  # Example:
+  #   botright_browser_path: "D:\\Browsers\\ungoogled-chromium\\chrome.exe"
+  botright_browser_path: ""
 
 # Song generation settings
 generation:

@@ -48,6 +48,18 @@ For compatibility routes such as `/v1/chat/completions`, the code and docs must 
 
 Do not present a translated endpoint as a full protocol implementation when it only adapts one use case.
 
+### Pattern: portable browser integrations need an explicit path escape hatch
+
+If a browser automation dependency discovers browsers from OS registries only, add a project config escape hatch for portable executables.
+
+For Botright in this project:
+
+- prefer auto-detection first
+- allow `suno_api.botright_browser_path`
+- allow `SUNO_BOTRIGHT_BROWSER_PATH`
+
+This avoids coupling CAPTCHA stability to Windows browser registration state.
+
 ---
 
 ## Forbidden Patterns

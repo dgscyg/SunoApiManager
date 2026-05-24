@@ -142,6 +142,9 @@ suno_api:
   # Suno session cookie (required)
   # See the "Getting the Cookie" section below
   cookie: "__client=eyJ..."
+  # Optional explicit Chromium-family browser path for Botright CAPTCHA solving
+  # Useful for portable Ungoogled Chromium on Windows
+  botright_browser_path: "D:\\Browsers\\ungoogled-chromium\\chrome.exe"
 
 # Song generation settings
 generation:
@@ -168,6 +171,23 @@ server:
 ```
 
 > All settings can also be changed from the Settings page in the web UI.
+
+### Optional: Force Botright to use Ungoogled Chromium
+
+If Botright logs that `Ungoogled Chromium not found` on Windows, it usually means your browser exists as a portable executable but is not registered in the Windows browser list.
+
+You can force Botright to use it by setting:
+
+```yaml
+suno_api:
+  botright_browser_path: "D:\\Browsers\\ungoogled-chromium\\chrome.exe"
+```
+
+Or via environment variable:
+
+```env
+SUNO_BOTRIGHT_BROWSER_PATH=D:\Browsers\ungoogled-chromium\chrome.exe
+```
 
 ### Getting the Cookie
 

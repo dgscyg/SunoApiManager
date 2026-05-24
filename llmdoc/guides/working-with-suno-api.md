@@ -249,6 +249,23 @@ suno_api:
 client._set_proxy("http://new-proxy:8080")
 ```
 
+### Botright 显式浏览器路径
+
+如果你在 Windows 上使用便携版 Ungoogled Chromium，而 Botright 没有自动识别到 `chromium`，可以显式指定浏览器路径：
+
+```yaml
+suno_api:
+  botright_browser_path: "D:\\Browsers\\ungoogled-chromium\\chrome.exe"
+```
+
+或：
+
+```env
+SUNO_BOTRIGHT_BROWSER_PATH=D:\Browsers\ungoogled-chromium\chrome.exe
+```
+
+这样 Botright 会优先使用你指定的 Chromium-family 浏览器进行 CAPTCHA 求解，而不是回退到 Google Chrome。
+
 ## 重置客户端
 
 当 cookie 更新后：
